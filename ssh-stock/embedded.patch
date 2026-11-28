@@ -594,7 +594,7 @@
  			debug_f("can't open %s: %s", _PATH_TTY,
  			    strerror(errno));
  			use_askpass = 1;
-@@ -182,6 +292,20 @@
+@@ -182,6 +292,24 @@
  		return ret;
  	}
  
@@ -608,9 +608,13 @@
 +	}
 +	/* A sandboxed worker can get EPERM instead of ENXIO for /dev/tty. */
 +	if ((flags & RP_HOSTKEY_CONFIRM) &&
-+	    (tty_errno == ENXIO || tty_errno == EPERM) &&
-+	    isatty(STDIN_FILENO))
-+		return ashell_read_confirmation(prompt, buf, sizeof buf);
++	    (tty_errno == ENXIO || tty_errno == EPERM)) {
++		/* A jump worker's stdin carries SSH packets, not terminal input. */
++		if (ios_getSecretInput() != NULL)
++			return ashell_read_secret(prompt, buf, sizeof buf, 1);
++		if (isatty(STDIN_FILENO))
++			return ashell_read_confirmation(prompt, buf, sizeof buf);
++	}
 +#endif
  	if (readpassphrase(prompt, buf, sizeof buf, rppflags) == NULL) {
  		if (flags & RP_ALLOW_EOF)
