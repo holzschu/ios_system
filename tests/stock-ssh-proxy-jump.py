@@ -5,7 +5,10 @@
 # ///
 """Run Stock SSH ProxyJump in a worker-enabled a-Shell host on an iOS Simulator."""
 
+import base64
 import getpass
+import hashlib
+import re
 import shlex
 import shutil
 import socket
@@ -106,16 +109,50 @@ def preserved(path):
             path.write_bytes(before)
 
 
-def check_password_jump(simulator, bundle_id, documents, fixture, console, hosts):
+def host_keys(path):
+    return {tuple(line.split()[:3]) for line in path.read_bytes().splitlines() if line}
+
+
+def check_password_jump(
+    simulator, bundle_id, documents, fixture, console, hosts, *, first_contact=False
+):
     case = "two-password-jump" if len(hosts) == 2 else "three-password-jump"
-    prompt_suffix = b"'s password: "
-    secrets = [(fixture / name).read_bytes().rstrip(b"\n") for name in hosts]
+    password_suffix = b"'s password: "
+    confirm_suffix = (
+        b"Are you sure you want to continue connecting (yes/no/[fingerprint])? "
+    )
+    prompts = re.compile(
+        re.escape(confirm_suffix) + rb"|[^\r\n]+" + re.escape(password_suffix)
+    )
+    secrets = [
+        (fixture / name).read_bytes().rstrip(b"\n")
+        for name in (hosts[-1:] if first_contact else hosts)
+    ]
     if any(len(secret) < 12 or not secret.isalnum() for secret in secrets):
         raise RuntimeError(
             "Use alphanumeric fixture passwords of at least 12 characters"
         )
-    if len(set(secrets)) != len(hosts):
+    if len(set(secrets)) != len(secrets):
         raise RuntimeError("Each jump and the target must have a different password")
+    expected_keys = set()
+    answers = []
+    if first_contact:
+        case = "first-contact-jump"
+        pinned = host_keys(fixture / "known_hosts")
+        for name in hosts:
+            matches = [key for key in pinned if key[0] == name.encode()]
+            if len(matches) != 1 or len(matches[0]) != 3:
+                raise RuntimeError(f"Expected one independently pinned host key for {name}")
+            key = matches[0]
+            expected_keys.add(key)
+            digest = hashlib.sha256(base64.b64decode(key[2], validate=True)).digest()
+            fingerprint = b"SHA256:" + base64.b64encode(digest).rstrip(b"=")
+            answers.append((confirm_suffix, fingerprint, b"yes"))
+    password_hosts = hosts[-1:] if first_contact else hosts
+    answers.extend(
+        (f"@{name}'s password: ".encode(), None, secret)
+        for name, secret in zip(password_hosts, secrets)
+    )
     # AXe matches the simulator UDID as printed by simctl, not UUID's lowercase form.
     device = str(simulator).upper()
     stop = ["xcrun", "simctl", "terminate", device, bundle_id]
@@ -153,7 +190,14 @@ def check_password_jump(simulator, bundle_id, documents, fixture, console, hosts
         config.write_text(
             (fixture / "config").read_text().replace("@FIXTURE@", str(root))
         )
-        shutil.copyfile(fixture / "known_hosts", root / "known_hosts")
+        known = root / "known_hosts"
+        if first_contact:
+            known.touch()
+            client = root / "first-contact-identity"
+            client.touch(mode=0o600)
+            shutil.copyfile(fixture / client.name, client)
+        else:
+            shutil.copyfile(fixture / "known_hosts", known)
         out, err = root / "out", root / "err"
         command = shlex.join(
             [
@@ -185,60 +229,79 @@ def check_password_jump(simulator, bundle_id, documents, fixture, console, hosts
             )
             answered = 0
             seen = 0
-            denied = False
-            status_ok = False
+            denied = host_rejected = status_ok = False
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 stderr = read(err)
-                seen = stderr.count(prompt_suffix)
+                matches = list(prompts.finditer(stderr))
+                seen = len(matches)
                 denied = b"Permission denied (" in stderr
+                host_rejected = b"Host key verification failed." in stderr
                 status_ok = b"debug1: Exit status 0" in stderr
-                if denied or status_ok:
+                if denied or host_rejected or status_ok:
                     break
                 if seen > answered:
-                    prompt = stderr.splitlines()[-1]
-                    if (
-                        seen != answered + 1
-                        or answered == len(hosts)
-                        or not prompt.endswith(
-                            f"@{hosts[answered]}'s password: ".encode()
-                        )
+                    if seen != answered + 1 or answered == len(answers):
+                        break
+                    expected, fingerprint, reply = answers[answered]
+                    previous_end = matches[-2].end() if seen > 1 else 0
+                    challenge = stderr[previous_end : matches[-1].start()]
+                    if not matches[-1].group().endswith(expected) or (
+                        fingerprint is not None
+                        and b"key fingerprint is: " + fingerprint + b"\n" not in challenge
                     ):
                         break
-                    type_line(secrets[answered])
+                    type_line(reply)
                     answered += 1
                 time.sleep(0.1)
             stdout, stderr = read(out), read(err)
             login = MARKER.encode() in stdout.splitlines()
             echoed = any(secret in stdout or secret in stderr for secret in secrets)
+            keys_saved = not first_contact or host_keys(known) == expected_keys
             passed = (
                 status_ok
                 and login
                 and not echoed
-                and answered == seen == len(hosts)
-                and prompt_suffix not in stdout
+                and answered == seen == len(answers)
+                and not prompts.search(stdout)
+                and keys_saved
             )
             status = (
                 "0"
                 if status_ok
                 else "permission denied"
                 if denied
+                else "host key verification failed"
+                if host_rejected
                 else "incomplete"
                 if err.exists()
                 else "command not started"
             )
             console.print(
                 f"{case}: status={status} prompts={seen} "
-                f"answers={answered} echoed={echoed} login={login}",
+                f"answers={answered} echoed={echoed} login={login}"
+                + (f" keys_saved={keys_saved}" if first_contact else ""),
                 markup=False,
             )
             if not passed:
+                diagnostics = (
+                    b"debug1: Connecting to ",
+                    b"debug1: read_passphrase: can't open /dev/tty:",
+                    b"Host key verification failed.",
+                    b"kex_exchange_identification:",
+                    b"Connection closed by UNKNOWN port ",
+                )
+                for line in stderr.splitlines():
+                    if line.startswith(diagnostics) and not any(
+                        secret in line for secret in secrets
+                    ):
+                        console.print(line.decode(errors="replace"), markup=False)
                 raise RuntimeError(
                     "Expected ordered hop and target prompts, a successful login, "
-                    "and no passwords in the output streams"
+                    "no passwords in output, and both host keys saved on first contact"
                 )
 
-            if len(hosts) > 2:
+            if first_contact or len(hosts) > 2:
                 return
 
             # A custom proxy must not use the foreground authentication input.
@@ -265,7 +328,7 @@ def check_password_jump(simulator, bundle_id, documents, fixture, console, hosts
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 stdout, stderr = read(out), read(err)
-                if prompt_suffix in stdout or prompt_suffix in stderr:
+                if prompts.search(stdout) or prompts.search(stderr):
                     raise RuntimeError("Custom ProxyCommand unexpectedly prompted")
                 if b"Permission denied (password)." in stderr:
                     break
@@ -430,6 +493,16 @@ def main(
                 console,
                 ("password-hop", "password-target"),
             )
+            if (password_fixture / "first-contact-identity").is_file():
+                check_password_jump(
+                    simulator,
+                    bundle_id,
+                    documents,
+                    password_fixture,
+                    console,
+                    ("first-contact-hop", "first-contact-target"),
+                    first_contact=True,
+                )
         print("STOCK_SSH_PROXY_JUMP_PASS")
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
