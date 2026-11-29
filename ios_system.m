@@ -449,6 +449,11 @@ extern void ios_waitForThreadCompletion(pid_t pid);
 
 // pid of the command running on this thread, so exit() can record its status too.
 static __thread pid_t commandPid = -1;
+static __thread bool registeredWorkerRoot;
+
+bool ios_is_registered_worker_root(void) {
+    return registeredWorkerRoot;
+}
 
 // Allocation owns adapter state, including slots claimed without ios_system.
 void ios_resetPidWorkerState(pid_t pid) {
@@ -1734,6 +1739,7 @@ static void* run_function(void* parameters) {
     currentWebAssemblyCommandOrder = p->webAssemblyOrder;
     p->commandStarted = true;
     commandPid = p->pid;
+    registeredWorkerRoot = p->registeredRootImage != NULL;
     currentOwnedStreams = p->ownedStreams;
     NSLog(@"Storing thread_id: %x pid: %d isPipeOut: %x isPipeErr: %x stdin %d stdout %d stderr %d command= %s\n", pthread_self(), ios_currentPid(), p->isPipeOut, p->isPipeErr,
           (p->stdin == nil) ? -1 : fileno(p->stdin),

@@ -2,6 +2,7 @@
 #define IOS_SPAWN_H
 #include <sys/types.h>
 #include <stddef.h>
+#include <stdbool.h>
 #include <sys/resource.h>
 #include <stdio.h>
 #ifdef __cplusplus
@@ -39,6 +40,8 @@ int ios_check_registered_worker_image(const char *image);
  * streams until ios_waitpid(pid). argv does not select the image or go
  * through a shell and is copied before the call returns. */
 int ios_start_registered_worker_root(const char *image, char *const argv[]);
+/* True on the typed root command thread, not on its launcher or children. */
+bool ios_is_registered_worker_root(void);
 /* Start a registered image in another isolated worker, without shell or host
  * fallback. argv is data; image is an exact registry key. On success *pid is
  * the allocated worker PID and the caller must reap it. On error *pid is
