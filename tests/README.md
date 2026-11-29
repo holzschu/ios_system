@@ -247,6 +247,8 @@ The arm64 Simulator host with five workers on Xcode 27.1 exited 0 with `CPU chil
 
 Build/register it as a command framework with `-Dmain=spawn_context_main`, Foundation and the matching ios_system framework. Register `spawn-context` as `["SpawnContextChecks.framework/SpawnContextChecks", "spawn_context_main", "", "file"]`, provide its empty app/bin marker, and pass the disposable host HOME as its only argument. The baseline fails the cwd check; the fixed implementation must pass both checks.
 
+`spawn-signal.m` checks cancellation and non-consuming readiness. It probes a real child, rejects group and unsupported signals, cancels it with SIGTERM, and requires a signaled `ios_full_waitpid` result. A child signaled after the completion barrier but before reap still reports normal exit 143. Reaping makes the PID ineligible for both operations. Build with `-Dmain=spawn_signal_main`, Foundation and ios_system; register `spawn-signal` as `["@rpath/SignalChecks.framework/SignalChecks", "spawn_signal_main", "", "no"]` in the disposable host and pass its HOME as the only argument.
+
 # Spawned PID ownership
 
 `spawn-pid-reuse.m` lets a real Dash worker exit 7, then rotates the public PID allocator before calling `ios_wait4`. The worker PID must not be allocated again until the waiter reads its exit status; a second wait must fail with `ECHILD`. The pre-fix runtime reports `unreaped worker PID: FAIL` with `reused=1` and `waited=-1`. After reaping, the test recycles the PID, registers an ordinary thread and sends SIGINT through `ios_killpid`. The signal handler must run without cancelling the ordinary thread. The thread explicitly unblocks SIGINT because the host may pass a blocked mask.

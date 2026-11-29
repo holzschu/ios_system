@@ -31,14 +31,26 @@ int ios_posix_spawn_with_secret_input(pid_t *, const char *, const ios_posix_spa
 /* The worker owns this stream; borrowers must not close it. */
 void ios_setSecretInput(FILE *);
 FILE *ios_getSecretInput(void);
+/* Probe an unreaped ios_posix_spawn PID with signal 0, or queue a broker
+ * cancellation request with SIGHUP, SIGINT, SIGQUIT, SIGKILL or SIGTERM.
+ * Returns an errno value (0 on success); never sends a host signal. An
+ * observed completion is preserved. A concurrent exit can race cancellation
+ * on brokers that do not distinguish the two. */
+#define IOS_WORKER_KILL_SUPPORTED 1
+int ios_kill_worker(pid_t, int);
+/* Report readiness of an owned, unreaped worker without consuming its
+ * status or PID. Returns PID, 0 while active, or -1 with errno. */
+#define IOS_WORKER_PEEK_SUPPORTED 1
+pid_t ios_peek_worker(pid_t pid);
 /* Reap an ios_posix_spawn PID; options is 0 or WNOHANG. Returns PID, 0 while
  * running, or -1 with errno. Even after cancellation, the caller must reap the
  * child to release its PID. For status without usage, waitpid and
  * ios_full_waitpid also reap a positive worker PID. They accept WUNTRACED
  * and WCONTINUED, but workers report termination only. ios_waitpid only
  * blocks. Only one waiter may reap a child. Status uses waitpid
- * encoding (ios_killpid with SIGINT, SIGTERM, SIGKILL, SIGHUP or SIGQUIT:
- * exit 128 + signal; worker transport failure: exit 125).
+ * encoding (acknowledged ios_kill_worker cancellation: signal termination;
+ * legacy ios_killpid cancellation: exit 128 + signal; worker transport
+ * failure: exit 125).
  * Optional usage is the isolated worker's RUSAGE_SELF snapshot at command exit,
  * including process startup. availability is required when usage is requested;
  * zero means unavailable (including cancellation), never a measured zero. */
