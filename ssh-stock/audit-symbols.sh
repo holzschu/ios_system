@@ -26,12 +26,23 @@ sdkroot=$(xcrun --sdk "$sdk" --show-sdk-path)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# Keep library identity: another SDK dylib exporting the same name is not enough.
+# The install name belongs to LC_ID_DYLIB, not to the input's filesystem name.
+identity=$(xcrun otool -arch "$arch" -D "$binary")
+identity=$(awk 'NR > 1 && NF {print}' <<< "$identity")
+case "$identity" in
+    @rpath/SSHStock.framework/SSHStock|@rpath/SSHKeygenStock.framework/SSHKeygenStock|\
+    @rpath/SCPStock.framework/SCPStock|@rpath/SFTPStock.framework/SFTPStock) ;;
+    *) fail "unexpected Stock install name: ${identity:-missing}" ;;
+esac
+# otool -L includes the ID first; strip that one line, never a load command.
 links=$(xcrun otool -arch "$arch" -L "$binary")
 libs=$(awk '$2 == "(compatibility" {print $1}' <<< "$links")
+[ "${libs%%$'\n'*}" = "$identity" ] || fail "Library list does not start with the Stock install name"
+libs=$(awk 'NR > 1' <<< "$libs")
+# Keep library identity: another SDK dylib exporting the same name is not enough.
 while IFS= read -r lib; do
+    [ -n "$lib" ] || continue
     case "$lib" in
-        "@rpath/$name.framework/$name") continue ;;
         @rpath/ios_system.framework/ios_system|@rpath/openssl.framework/openssl)
             provider=${lib##*/}
             dependency="$frameworks/${lib#@rpath/}"
