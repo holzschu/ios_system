@@ -233,6 +233,7 @@ static int previousPid[IOS_FIRST_WORKER_PID];
 
 static int pid_overflow = 0;
 static pid_t current_pid = 0;
+static _Atomic(pthread_t) ordinaryReservationOwner;
 // We need to lock current_pid during operations
 pthread_mutex_t pid_mtx = PTHREAD_MUTEX_INITIALIZER;
 // Number of commands that are ending. Callers that change the directory or take a pid wait until it is zero.
@@ -321,6 +322,7 @@ static pid_t claimPidSlot(pid_t pid, bool worker) {
         storeEnvironment(currentEnvironment);
         getwd(previousDirectory[pid]);
         previousPid[pid] = parent;
+        atomic_store(&ordinaryReservationOwner, pthread_self());
         // Ordinary command registration releases pid_mtx.
     }
     return pid;
@@ -373,9 +375,18 @@ void ios_storeThreadIdForPid(pid_t pid, pthread_t thread) {
     // fprintf(stderr, "Unlocking pid %d, storing thread %x current value: %x\n", pid, thread,  thread_ids[pid]);
     if (thread_ids[pid] == -1) {
         thread_ids[pid] = thread;
+        if (pid > 0 && pid < IOS_FIRST_WORKER_PID) atomic_store(&ordinaryReservationOwner, NULL);
         if (!thread) notify_thread_completion();
     }
     pthread_mutex_unlock(&pid_mtx);
+}
+
+pid_t ios_callerReservedPid(void) {
+    pthread_t owner = atomic_load(&ordinaryReservationOwner);
+    // Only the reservation owner may read current_pid here: it still owns pid_mtx.
+    if (!owner || !pthread_equal(owner, pthread_self())) return -1;
+    return current_pid > 0 && current_pid < IOS_FIRST_WORKER_PID && thread_ids[current_pid] == (pthread_t)-1
+        ? current_pid : -1;
 }
 
 inline void ios_storeThreadId(pthread_t thread) {

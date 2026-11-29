@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <libgen.h> // for basename()
 #include <dlfcn.h>  // for dlopen()/dlsym()/dlclose()
+#include <mach-o/dyld.h>
 #include <glob.h>   // for wildcard expansion
 // Sideloading: when you compile yourself, as opposed to uploading on the app store
 // If true, all commands are enabled + debug messages if dylib not found.
@@ -418,6 +419,7 @@ typedef struct _functionParameters {
     bool ownedRunning, commandStarted, storeMainThread;
     pid_t pid;
     bool workerEligible, asyncSpawn;
+    char *registeredRootImage; // A typed root's identity is separate from argv[0].
     bool returnedNormally;
     int cancellationSignal;
     pthread_t signalThread;
@@ -566,6 +568,7 @@ static void clearRootThread(sessionParameters *session) {
 extern void ios_releaseBackgroundThread(pthread_t thread);
 extern void ios_releaseBackgroundThreadId(pid_t pid);
 extern void ios_storeThreadIdForPid(pid_t pid, pthread_t thread);
+extern pid_t ios_callerReservedPid(void);
 extern int startedPreparingWebAssemblyCommand(void);
 extern __thread int currentWebAssemblyCommandOrder;
 
@@ -776,7 +779,7 @@ static void cleanup_function(void* parameters) {
     p->ownedRunning = false;
     pthread_mutex_unlock(&ownedStreamsMutex);
     bool backgroundCommand = p->backgroundCommand;
-    char* commandName = p->argv[0];
+    char* commandName = p->registeredRootImage ?: p->argv[0];
     char* currentSessionCommandName = NULL;
     bool toNonInteractive = false;
     
@@ -821,9 +824,9 @@ static void cleanup_function(void* parameters) {
     // release parameters:
     NSLog(@"Terminating command: %s thread_id %x stdin %d stdout %d stderr %d isPipeOut %d", commandName, current_thread, fileno(p->stdin), fileno(p->stdout), fileno(p->stderr), p->isPipeOut);
     // Can we close stdin too?
-    bool mustCloseStdin = fileno(p->stdin) != fileno(stdin);
+    bool mustCloseStdin = p->registeredRootImage == NULL && fileno(p->stdin) != fileno(stdin);
     if (strncmp(commandName, "python", 6) == 0) mustCloseStdin = false;
-    bool isSh = strcmp(p->argv[0], "sh") == 0;
+    bool isSh = strcmp(commandName, "sh") == 0;
     bool mustCloseStderr = (fileno(p->stderr) != fileno(stderr)) && (fileno(p->stderr) != fileno(p->stdout))  && (fileno(p->stdout) != fileno(p->stdin));
     if (!isSh) {
         mustCloseStderr &= p->isPipeErr;
@@ -837,7 +840,7 @@ static void cleanup_function(void* parameters) {
     ios_cleanupBegin();
     pthread_mutex_lock(&pid_mtx); // Someone else may have the lock, so we wait.
     pthread_mutex_unlock(&pid_mtx);
-    if (mustCloseStderr && !callerOwnsStream(p->stderr)) {
+    if (!p->registeredRootImage && mustCloseStderr && !callerOwnsStream(p->stderr)) {
         NSLog(@"Closing stderr (mustCloseStderr): %d \n", fileno(p->stderr));
         int res = fclose(p->stderr);
     }
@@ -849,7 +852,7 @@ static void cleanup_function(void* parameters) {
             mustCloseStdout &= fileno(p->stdout) != fileno(currentSession->stdout);
         }
     }
-    if (mustCloseStdout && !callerOwnsStream(p->stdout)) {
+    if (!p->registeredRootImage && mustCloseStdout && !callerOwnsStream(p->stdout)) {
         int fd = fileno(p->stdout);
         NSLog(@"Closing stdout (mustCloseStdout): %d \n", fileno(p->stdout));
         int res = fclose(p->stdout);
@@ -907,7 +910,9 @@ static void cleanup_function(void* parameters) {
     ios_cleanupBegin();
     // Specific to run multiple python3 interpreters:
     NSString* commandNameString = [NSString stringWithCString: commandName encoding:NSUTF8StringEncoding];
-    if (strncmp(commandName, "python", 6) == 0) {
+    if (p->registeredRootImage) {
+        // An exact MAIN/SELF entry does not reserve a legacy interpreter slot.
+    } else if (strncmp(commandName, "python", 6) == 0) {
         // It could be one of the multiple python3 interpreters
         PythonIsRunning[p->numInterpreter] = false;
     }
@@ -1026,7 +1031,8 @@ static void cleanup_function(void* parameters) {
     ios_cleanupEnd();
     NSLog(@"returning from cleanup_function, session: %s\n", (char*)currentSession->context);
     leaveOwnedCommand(p);
-    free(parameters); // Allocated in ios_system
+    free(p->registeredRootImage);
+    free(parameters);
 }
 
 // Avoir calling crash_handler several times:
@@ -1719,7 +1725,7 @@ static void* run_function(void* parameters) {
           (p->stdin == nil) ? -1 : fileno(p->stdin),
           (p->stdout == nil) ? -1 : fileno(p->stdout),
           (p->stderr == nil) ? -1 : fileno(p->stderr), p->argv[0]);
-    ios_storeThreadId(pthread_self());
+    if (!p->registeredRootImage) ios_storeThreadId(pthread_self());
     if (p->storeRootThread && (p->session != NULL)) {
         NSLog(@"Storing thread_id: %x as root_thread\n", pthread_self());
         p->session->current_command_root_thread = pthread_self();
@@ -1729,6 +1735,8 @@ static void* run_function(void* parameters) {
         pthread_t noMainThread = NULL;
         atomic_compare_exchange_strong(&p->session->mainThreadId, &noMainThread, pthread_self());
     }
+    // Publish the typed root before releasing its reservation to another caller.
+    if (p->registeredRootImage) ios_storeThreadIdForPid(p->pid, pthread_self());
     // NSLog(@"Starting command: %s thread_id %x", p->argv[0], pthread_self());
     // re-initialize for getopt:
     ios_getoptReset();
@@ -1738,7 +1746,8 @@ static void* run_function(void* parameters) {
     thread_stderr = p->stderr;
     thread_context = p->context;
     currentSession = p->session;
-    if ((strcmp(p->argv[0], "less") == 0) || (strcmp(p->argv[0], "more") == 0)) {
+    const char *commandName = p->registeredRootImage ?: p->argv[0];
+    if ((strcmp(commandName, "less") == 0) || (strcmp(commandName, "more") == 0)) {
         if (currentSession != nil) currentSession->activePager = TRUE;
     }
 
@@ -1791,7 +1800,7 @@ static void* run_function(void* parameters) {
         p->ownedRunning = !cancelled;
         pthread_mutex_unlock(&ownedStreamsMutex);
         int retval = 130;
-        bool host = hostWanted(p->argv[0]);
+        bool host = !p->registeredRootImage && hostWanted(commandName);
         if (!cancelled && !((host || p->workerEligible) && runInWorker(p, &retval, NULL))) {
             if (host) {
                 fprintf(p->stderr, "host execution required for %s: %s\n", p->argv[0], strerror(errno));
@@ -4005,6 +4014,97 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
     return NULL;
 }
 
+
+// Typed launch does not search PATH, follow aliases, or load libraries during admission.
+static int resolveRegisteredWorkerImage(const char *image, int (**entrypoint)(int, char **), void **imageHandle) {
+    if (image == NULL || *image == '\0') return EINVAL;
+    NSString *key = [[NSString alloc] initWithUTF8String:image];
+    if (key == nil) return EILSEQ;
+    if (commandList == nil) initializeCommandList();
+    NSArray<NSString *> *record = commandList[key];
+    if (![record isKindOfClass:NSArray.class] || record.count < 2 ||
+        ![record[0] isKindOfClass:NSString.class] || ![record[1] isKindOfClass:NSString.class] ||
+        record[1].length == 0) return ENOENT;
+
+    bool main = [record[0] isEqualToString:@"MAIN"];
+    if (!main && ![record[0] isEqualToString:@"SELF"]) return ENOTSUP;
+    void *handle = main ? RTLD_MAIN_ONLY : RTLD_SELF;
+    void *symbol = dlsym(handle, record[1].UTF8String);
+    Dl_info owner, runtime;
+    if (!symbol || !dladdr(symbol, &owner)) return ENOENT;
+    // RTLD_SELF can also find a symbol in a subsequent image. Do not admit it.
+    if (main ? owner.dli_fbase != _dyld_get_image_header(0)
+             : (!dladdr(&ios_check_registered_worker_image, &runtime) || owner.dli_fbase != runtime.dli_fbase))
+        return ENOENT;
+    *entrypoint = (int (*)(int, char **))symbol;
+    *imageHandle = handle;
+    return 0;
+}
+
+int ios_check_registered_worker_image(const char *image) {
+    int (*entrypoint)(int, char **);
+    void *handle;
+    return resolveRegisteredWorkerImage(image, &entrypoint, &handle);
+}
+
+int ios_start_registered_worker_root(const char *image, char *const argv[]) {
+    // Like ios_system, this consumes the caller's ordinary ios_fork reservation.
+    pid_t pid = ios_callerReservedPid();
+    if (pid < 0) return EINVAL;
+
+    functionParameters *params = NULL;
+    int (*function)(int, char **);
+    void *handle;
+    int error = resolveRegisteredWorkerImage(image, &function, &handle);
+    if (error) goto reject;
+    if (!argv || !argv[0] || !currentSession || commandPid != -1 || !thread_stdin ||
+        !thread_stdout || !thread_stderr || currentSession->numCommand || currentSession->mainThreadId) {
+        error = EINVAL;
+        goto reject;
+    }
+    int argc = 0;
+    while (argv[argc]) {
+        if (argc == INT_MAX - 1) { error = E2BIG; goto reject; }
+        argc++;
+    }
+    params = calloc(1, sizeof(*params));
+    if (!params) { error = ENOMEM; goto reject; }
+    params->registeredRootImage = strdup(image);
+    params->argv = calloc((size_t)argc + 1, sizeof(*params->argv));
+    if (!params->registeredRootImage || !params->argv) { error = ENOMEM; goto reject; }
+    while (params->argc < argc) {
+        char *argument = strdup(argv[params->argc]);
+        if (!argument) { error = ENOMEM; goto reject; }
+        params->argv[params->argc++] = argument;
+    }
+    params->stdin = thread_stdin;
+    params->stdout = thread_stdout;
+    params->stderr = thread_stderr;
+    params->context = thread_context;
+    params->session = currentSession;
+    params->function = function;
+    params->dlHandle = handle;
+    params->pid = pid;
+    params->storeRootThread = true;
+    params->storeMainThread = true;
+    strlcpy(currentSession->commandName[0], image, NAME_MAX);
+    currentSession->numCommand = 1;
+    volatile pthread_t thread = NULL;
+    error = createOwnedCommand(&thread, params);
+    if (!error) pthread_detach(thread);
+    return error;
+
+reject:
+    if (params) {
+        for (int i = 0; i < params->argc; i++) free(params->argv[i]);
+        free(params->argv);
+        free(params->registeredRootImage);
+        free(params);
+    }
+    ios_storePidStatus(pid, 126);
+    ios_storeThreadIdForPid(pid, 0);
+    return error;
+}
 
 int ios_system(const char* inputCmd) {
     NSLog(@"command = %s pid= %d\n", inputCmd, ios_currentPid());

@@ -249,6 +249,12 @@ Build/register it as a command framework with `-Dmain=spawn_context_main`, Found
 
 `spawn-signal.m` checks cancellation and non-consuming readiness. It probes a real child, rejects group and unsupported signals, cancels it with SIGTERM, and requires a signaled `ios_full_waitpid` result. A child signaled after the completion barrier but before reap still reports normal exit 143. Reaping makes the PID ineligible for both operations. Build with `-Dmain=spawn_signal_main`, Foundation and ios_system; register `spawn-signal` as `["@rpath/SignalChecks.framework/SignalChecks", "spawn_signal_main", "", "no"]` in the disposable host and pass its HOME as the only argument.
 
+# Registered worker images
+
+`registered-worker-image.m` uses the public registry and worker-root API. Preflight must not start the entry, follow a relative path, admit an unloaded library or accept a missing symbol. The exact registry key launches the fixture with an unrelated `argv[0]`, an empty argument, spaces, quotes, a newline and literal shell syntax. A missing key returns `ENOENT` before entering a command; the registered command waits to normal exit 7. This exercises a single isolated worker root, not the app's broker or a guest WASI process.
+
+Build and run the executable as for `window-size.m` above, using `-fobjc-arc -I . -Wl,-export_dynamic`. Use `registered-worker-image.m` as the input and put an empty `commandDictionary.plist` next to the executable (`plutil -create xml1`). Run the same binary against the prior framework for an absent-API exit 66, then against the candidate for `registered worker image lookup and launch: PASS` and exit 0.
+
 # Spawned PID ownership
 
 `spawn-pid-reuse.m` lets a real Dash worker exit 7, then rotates the public PID allocator before calling `ios_wait4`. The worker PID must not be allocated again until the waiter reads its exit status; a second wait must fail with `ECHILD`. The pre-fix runtime reports `unreaped worker PID: FAIL` with `reused=1` and `waited=-1`. After reaping, the test recycles the PID, registers an ordinary thread and sends SIGINT through `ios_killpid`. The signal handler must run without cancelling the ordinary thread. The thread explicitly unblocks SIGINT because the host may pass a blocked mask.

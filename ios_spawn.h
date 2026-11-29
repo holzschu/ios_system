@@ -28,6 +28,17 @@ int ios_spawn_sftp_escape(pid_t *, const char *, const ios_posix_spawn_file_acti
 /* Stock transfer clients may lend their virtual terminal input to SSH without
  * replacing the child's protocol streams. A noninteractive caller lends nothing. */
 int ios_posix_spawn_with_secret_input(pid_t *, const char *, const ios_posix_spawn_file_actions_t *, char *const [], char *const []);
+/* Preflight an exact MAIN or SELF command registry key without loading an image.
+ * Returns 0 if its entry point is present or an errno value otherwise.
+ * Does not search PATH, expand aliases, allocate a PID, or start a command. */
+int ios_check_registered_worker_image(const char *image);
+/* Start an exact registered command in an isolated worker's idle session.
+ * The worker sets its streams and environment before calling this function.
+ * Call on the thread holding an ordinary ios_fork reservation, which this
+ * consumes even on rejection. Returns an errno value. The caller owns the
+ * streams until ios_waitpid(pid). argv does not select the image or go
+ * through a shell and is copied before the call returns. */
+int ios_start_registered_worker_root(const char *image, char *const argv[]);
 /* The worker owns this stream; borrowers must not close it. */
 void ios_setSecretInput(FILE *);
 FILE *ios_getSecretInput(void);
