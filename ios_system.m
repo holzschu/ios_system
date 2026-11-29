@@ -1600,11 +1600,15 @@ static void *spawnedWorkerMain(void *argument) {
 static int spawnWorker(pid_t *pid, const char *path,
                        const ios_posix_spawn_file_actions_t *actions,
                        const void *attributes, char *const argv[], char *const envp[],
-                       bool sftpEscape, bool borrowSecretInput) {
+                       bool sftpEscape, bool borrowSecretInput, bool registeredImage) {
     if (pid == NULL || path == NULL || argv == NULL || argv[0] == NULL) return EINVAL;
     if (attributes != NULL) return ENOTSUP;
-    int (*spawn)(const char *, const char *, unsigned, unsigned, const char *const *, workerPaneOptions *, int *, void **) = workerAPI("spawn_ex");
-    if (!spawn || !workerAPI("cancel") || !workerAPI("release") || !workerAPI("poll") ||
+    if (registeredImage && (!*path || !thread_stdin || !thread_stdout || !thread_stderr)) return EINVAL;
+    int (*spawn)(const char *, const char *, unsigned, unsigned, const char *const *, workerPaneOptions *, int *, void **) =
+        registeredImage ? NULL : workerAPI("spawn_ex");
+    int (*spawnRegistered)(const char *, const char *const *, const char *, const char *const *, workerPaneOptions *, int *, void **) =
+        registeredImage ? workerAPI("spawn_registered") : NULL;
+    if ((!spawn && !spawnRegistered) || !workerAPI("cancel") || !workerAPI("release") || !workerAPI("poll") ||
         !workerAPI("close_stdin")) return ENOTSUP;
     int descriptors[3] = { fileno(thread_stdin), fileno(thread_stdout), fileno(thread_stderr) };
     if (actions) {
@@ -1633,8 +1637,8 @@ static int spawnWorker(pid_t *pid, const char *path,
             return error;
         }
     }
-    NSMutableString *line = [NSMutableString new];
-    for (int i = 0; argv[i]; i++)
+    NSMutableString *line = registeredImage ? nil : [NSMutableString new];
+    for (int i = 0; line && argv[i]; i++)
         [line appendFormat:@"%s'%@'", i ? " " : "", [[NSString stringWithUTF8String:argv[i]] stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
     char cwd[MAXPATHLEN];
     const char *directory = actions && actions->cwd ? actions->cwd : getcwd(cwd, sizeof(cwd));
@@ -1677,8 +1681,13 @@ static int spawnWorker(pid_t *pid, const char *path,
         return error;
     }
     // Do not let the broker start a command until both PID and proxy are available.
-    error = spawn(line.UTF8String, directory, 80, 24,
-        (const char *const *)envp, &options, &child->worker.fd, &child->worker.job);
+    if (spawnRegistered) {
+        error = spawnRegistered(path, (const char *const *)argv, directory, (const char *const *)envp,
+            &options, &child->worker.fd, &child->worker.job);
+    } else {
+        error = spawn(line.UTF8String, directory, 80, 24,
+            (const char *const *)envp, &options, &child->worker.fd, &child->worker.job);
+    }
     child->worker.errFd = options.stderr_fd;
     child->admitted = error == 0;
     dispatch_semaphore_signal(start);
@@ -1700,18 +1709,23 @@ static int spawnWorker(pid_t *pid, const char *path,
 
 int ios_posix_spawn(pid_t *pid, const char *path, const ios_posix_spawn_file_actions_t *actions,
                     const void *attributes, char *const argv[], char *const envp[]) {
-    return spawnWorker(pid, path, actions, attributes, argv, envp, false, false);
+    return spawnWorker(pid, path, actions, attributes, argv, envp, false, false, false);
+}
+
+int ios_posix_spawn_registered(pid_t *pid, const char *image, const ios_posix_spawn_file_actions_t *actions,
+                               char *const argv[], char *const envp[]) {
+    return spawnWorker(pid, image, actions, NULL, argv, envp, false, false, true);
 }
 
 int ios_spawn_sftp_escape(pid_t *pid, const char *path, const ios_posix_spawn_file_actions_t *actions,
                     const void *attributes, char *const argv[], char *const envp[]) {
-    return spawnWorker(pid, path, actions, attributes, argv, envp, true, false);
+    return spawnWorker(pid, path, actions, attributes, argv, envp, true, false, false);
 }
 
 int ios_posix_spawn_with_secret_input(pid_t *pid, const char *path,
                                      const ios_posix_spawn_file_actions_t *actions,
                                      char *const argv[], char *const envp[]) {
-    return spawnWorker(pid, path, actions, NULL, argv, envp, false, true);
+    return spawnWorker(pid, path, actions, NULL, argv, envp, false, true, false);
 }
 
 extern void ios_getoptReset(void); // restarts getopt for a new command (getopt.c)

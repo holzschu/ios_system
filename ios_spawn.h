@@ -39,6 +39,12 @@ int ios_check_registered_worker_image(const char *image);
  * streams until ios_waitpid(pid). argv does not select the image or go
  * through a shell and is copied before the call returns. */
 int ios_start_registered_worker_root(const char *image, char *const argv[]);
+/* Start a registered image in another isolated worker, without shell or host
+ * fallback. argv is data; image is an exact registry key. On success *pid is
+ * the allocated worker PID and the caller must reap it. On error *pid is
+ * unchanged. Supports the existing stdin/stdout/stderr file actions only. */
+int ios_posix_spawn_registered(pid_t *pid, const char *image, const ios_posix_spawn_file_actions_t *actions,
+                               char *const argv[], char *const envp[]);
 /* The worker owns this stream; borrowers must not close it. */
 void ios_setSecretInput(FILE *);
 FILE *ios_getSecretInput(void);
