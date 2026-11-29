@@ -36,7 +36,8 @@ static const char* modname_from_fn(const char* fn)
 }
 
 int wasm3(int argc, char** argv) {
-    unsigned argStackSize = 256*1024;
+    // unsigned argStackSize = 256*1024;
+    unsigned argStackSize = 4 * 256*1024;
     if (argc < 2) {
         fprintf(thread_stderr, "Usage: wasm3 command arguments\n"); fflush(thread_stderr);
         return 1;

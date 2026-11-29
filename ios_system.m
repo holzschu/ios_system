@@ -631,7 +631,14 @@ static void cleanup_function(void *parameters);
 
 static int createOwnedCommand(volatile pthread_t *thread, functionParameters *parameters) {
     prepareOwnedCommand(parameters);
-    int error = pthread_create((pthread_t *)thread, NULL, run_function, parameters);
+    // Experimental: increase the thread stack size for wasm3
+    pthread_attr_t thread_attr;
+    pthread_attr_init(&thread_attr);
+    size_t tmp_size=0;
+    if (strcmp(parameters->argv[0], "wasm3") == 0) {
+        pthread_attr_setstacksize(&thread_attr , 1024 * 1024);
+    }
+    int error = pthread_create((pthread_t *)thread, &thread_attr, run_function, parameters);
     if (error) {
         ios_storePidStatus(ios_currentPid(), 126);
         // Release the allocated synthetic PID before cleanup waits on pid_mtx.
