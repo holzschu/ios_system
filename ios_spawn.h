@@ -51,6 +51,9 @@ int ios_posix_spawn_registered(pid_t *pid, const char *image, const ios_posix_sp
 /* The worker owns this stream; borrowers must not close it. */
 void ios_setSecretInput(FILE *);
 FILE *ios_getSecretInput(void);
+/* Private operations implemented by the embedding worker broker. */
+enum { IOS_WORKER_GETPID, IOS_WORKER_GETPPID, IOS_WORKER_GETPGID, IOS_WORKER_SETPGID,
+       IOS_WORKER_GETSID, IOS_WORKER_SETSID, IOS_WORKER_SIGNAL };
 /* Probe an unreaped ios_posix_spawn PID with signal 0, or queue a broker
  * cancellation request with SIGHUP, SIGINT, SIGQUIT, SIGKILL or SIGTERM.
  * Returns an errno value (0 on success); never sends a host signal. An

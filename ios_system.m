@@ -81,6 +81,7 @@ typedef struct _sessionParameters {
     char previousDirectory[MAXPATHLEN];
     char localMiniRoot[MAXPATHLEN];
     pthread_t current_command_root_thread; // thread ID of first command
+    _Atomic int foregroundPid; // The foreground command published by Dash.
     pthread_t lastThreadId; // thread ID of last command.
     _Atomic(pthread_t) mainThreadId; // thread ID of parent command, if any (e.g. vim, which starts "sh -c cd dir && flake8 file")
     FILE* stdin;
@@ -103,6 +104,7 @@ static void initSessionParameters(sessionParameters* sp) {
     // NSFileManager *fileManager = [[NSFileManager alloc] init];
     sp->isMainThread = TRUE;
     sp->current_command_root_thread = 0;
+    atomic_init(&sp->foregroundPid, 0);
     sp->lastThreadId = 0;
     sp->mainThreadId = 0;
     NSString* currentDirectory = [NSFileManager.defaultManager currentDirectoryPath];
@@ -1183,6 +1185,81 @@ static void *workerAPI(const char *suffix) {
     char symbol[96];
     snprintf(symbol, sizeof(symbol), "%s%s", prefix, suffix);
     return dlsym(RTLD_DEFAULT, symbol);
+}
+
+static int nativeProcessControl(int operation, pid_t target, int value) {
+    int (*control)(int, pid_t, int) = workerAPI("native_process_control");
+    return control ? control(operation, target, value) : -ENOTCONN;
+}
+
+// Only an unattached caller falls back to Darwin. A broker error must not
+// reinterpret a logical PID or process group as a kernel target.
+static int publicProcessResult(int result) {
+    if (result >= 0) return result;
+    errno = -result;
+    return -1;
+}
+
+pid_t getpid(void) {
+    int result = nativeProcessControl(IOS_WORKER_GETPID, 0, 0);
+    if (result == -ENOTCONN) return (pid_t)NSProcessInfo.processInfo.processIdentifier;
+    return publicProcessResult(result);
+}
+pid_t getppid(void) {
+    int result = nativeProcessControl(IOS_WORKER_GETPPID, 0, 0);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    pid_t (*call)(void) = dlsym(RTLD_NEXT, "getppid");
+    return call ? call() : publicProcessResult(-ENOSYS);
+}
+pid_t getpgid(pid_t pid) {
+    int result = nativeProcessControl(IOS_WORKER_GETPGID, pid, 0);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    pid_t (*call)(pid_t) = dlsym(RTLD_NEXT, "getpgid");
+    return call ? call(pid) : publicProcessResult(-ENOSYS);
+}
+pid_t getpgrp(void) { return getpgid(0); }
+int setpgid(pid_t pid, pid_t group) {
+    int result = nativeProcessControl(IOS_WORKER_SETPGID, pid, group);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    int (*call)(pid_t, pid_t) = dlsym(RTLD_NEXT, "setpgid");
+    return call ? call(pid, group) : publicProcessResult(-ENOSYS);
+}
+pid_t getsid(pid_t pid) {
+    int result = nativeProcessControl(IOS_WORKER_GETSID, pid, 0);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    pid_t (*call)(pid_t) = dlsym(RTLD_NEXT, "getsid");
+    return call ? call(pid) : publicProcessResult(-ENOSYS);
+}
+pid_t setsid(void) {
+    int result = nativeProcessControl(IOS_WORKER_SETSID, 0, 0);
+    if (result != -ENOTCONN) return publicProcessResult(result);
+    pid_t (*call)(void) = dlsym(RTLD_NEXT, "setsid");
+    return call ? call() : publicProcessResult(-ENOSYS);
+}
+static int kernelSignal(pid_t pid, int signal) {
+    int (*call)(pid_t, int) = dlsym(RTLD_NEXT, "kill");
+    return call ? call(pid, signal) : publicProcessResult(-ENOSYS);
+}
+
+// Reserved for the worker service after authenticating the executing lease.
+int ios_signal_executor(int signal) {
+    return kernelSignal((pid_t)NSProcessInfo.processInfo.processIdentifier, signal);
+}
+int kill(pid_t pid, int signal) {
+    int result = nativeProcessControl(IOS_WORKER_SIGNAL, pid, signal);
+    if (result == -ENOTCONN) return kernelSignal(pid, signal);
+    if (result == -ESRCH && pid > 0 && pid < IOS_PID_STATUS_SLOTS)
+        return publicProcessResult(-ios_kill_worker(pid, signal));
+    return publicProcessResult(result);
+}
+int killpg(pid_t group, int signal) {
+    if (group < 0) return publicProcessResult(-EINVAL);
+    // A logical group ID of 1 must not become the broker's broadcast target.
+    int result = group == 1 ? nativeProcessControl(IOS_WORKER_GETPID, 0, 0)
+                            : nativeProcessControl(IOS_WORKER_SIGNAL, -group, signal);
+    if (result != -ENOTCONN) return publicProcessResult(group == 1 ? -ESRCH : result);
+    int (*call)(pid_t, int) = dlsym(RTLD_NEXT, "killpg");
+    return call ? call(group, signal) : publicProcessResult(-ENOSYS);
 }
 
 static void *executionAPI(const char *suffix, bool host) {
@@ -3360,6 +3437,13 @@ void ios_activateChildStreams(FILE** old_stdin, FILE** old_stdout,  FILE ** old_
         thread_stderr = child_stderr;
         child_stderr = NULL;
     }
+}
+
+__attribute__((visibility("default"))) int ashell_pane_exchange_foreground_pid(int pid) {
+    int previous = currentSession ? atomic_exchange(&currentSession->foregroundPid, pid) : 0;
+    int (*mirror)(int) = dlsym(RTLD_MAIN_ONLY, "herdr_pane_exchange_foreground_pid");
+    if (mirror) mirror(pid);
+    return previous;
 }
 
 int ios_kill(void)
