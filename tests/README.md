@@ -1,3 +1,23 @@
+# Native worker process dispatch
+
+`worker-process-control.m` is an embedding fixture for the native process ABI. It checks Darwin fallback without a worker, logical PID lookup and errno with a worker, rejection of logical group 1 without sending a broadcast request, and foreground publication across two sessions. It supplies only the embedding app's worker callback and pane PID mirror; it does not launch an extension worker.
+
+Build and run using the framework and Simulator commands below. Compile the fixture with both `-I .` and `-I ios_system`, add `-fobjc-arc -Wl,-export_dynamic`, and substitute `tests/worker-process-control.m` for `tests/window-size.m`. Use the same executable with each framework. The base exits 3 with `missing native process or foreground entry point`. The candidate exits 0 and prints `PASS: native process dispatch, Darwin fallback and session foreground publication`.
+
+# Logical terminal and foreground resize
+
+`logical-terminal.m` uses a socket pair and supplies the embedding app's terminal callback. It checks termios and foreground groups through both libc and `ioctl`, duplex `/dev/tty` duplication, refusal of `O_NONBLOCK`, and `TIOCGWINSZ`. An unrelated pipe must still report `ENOTTY`. The base exits 5 with `logical socket did not expose terminal attributes`; the candidate exits 0. This exercises the native ABI, not the app's descriptor authentication.
+
+`foreground-resize.m` runs a registered outer command that stays in the legacy thread slots while its nested command publishes its own foreground PID. The nested command reports `SIGWINCH` through a pipe. The base exits 3; the candidate exits 0 with `PASS: foreground nested command received SIGWINCH`.
+
+Build and launch the fixtures like `worker-process-control.m`, using a separate check directory for each. For the resize test, create the following registry beside its executable before launching:
+
+```sh
+plutil -create xml1 commandDictionary.plist
+plutil -insert resize-outer -json '["MAIN","resize_outer_main","","none"]' commandDictionary.plist
+plutil -insert resize-child -json '["MAIN","resize_child_main","","none"]' commandDictionary.plist
+```
+
 # Session window size
 
 `window-size.m` calls the public session APIs against the real ios_system framework. It checks independent sessions, reading from a thread without session TLS, resize, closed and unknown sessions, invalid arguments and unchanged outputs on errors.
@@ -247,9 +267,19 @@ The arm64 Simulator host with five workers on Xcode 27.1 exited 0 with `CPU chil
 
 Build/register it as a command framework with `-Dmain=spawn_context_main`, Foundation and the matching ios_system framework. Register `spawn-context` as `["SpawnContextChecks.framework/SpawnContextChecks", "spawn_context_main", "", "file"]`, provide its empty app/bin marker, and pass the disposable host HOME as its only argument. The baseline fails the cwd check; the fixed implementation must pass both checks.
 
+`spawn-signal.m` checks cancellation and non-consuming readiness. It probes a real child, rejects group and unsupported signals, cancels it with SIGTERM, and requires a signaled `ios_full_waitpid` result. A child signaled after the completion barrier but before reap still reports normal exit 143. Reaping makes the PID ineligible for both operations. Build with `-Dmain=spawn_signal_main`, Foundation and ios_system; register `spawn-signal` as `["@rpath/SignalChecks.framework/SignalChecks", "spawn_signal_main", "", "no"]` in the disposable host and pass its HOME as the only argument.
+
+# Registered worker images
+
+`registered-worker-image.m` uses the public registry and worker-root API. Preflight must not start the entry, follow a relative path, admit an unloaded library or accept a missing symbol. The exact registry key launches the fixture with an unrelated `argv[0]`, an empty argument, spaces, quotes, a newline and literal shell syntax. A missing key returns `ENOENT` before entering a command; the registered command waits to normal exit 7. This exercises a single isolated worker root, not the app's broker or a guest WASI process.
+
+Build and run the executable as for `window-size.m` above, using `-fobjc-arc -I . -Wl,-export_dynamic`. Use `registered-worker-image.m` as the input and put an empty `commandDictionary.plist` next to the executable (`plutil -create xml1`). Run the same binary against the prior framework for an absent-API exit 66, then against the candidate for `registered worker image lookup and launch: PASS` and exit 0.
+
 # Spawned PID ownership
 
-`spawn-pid-reuse.m` waits for a real worker, recycles its PID through the public allocator, registers an ordinary thread and sends SIGINT through `ios_killpid`. Expected: the signal handler runs; the ordinary thread is not cancelled. This fails when worker ownership is not reset on PID allocation. The ordinary thread explicitly unblocks SIGINT because the host may pass a blocked mask.
+`spawn-pid-reuse.m` lets a real Dash worker exit 7, then rotates the public PID allocator before calling `ios_wait4`. The worker PID must not be allocated again until the waiter reads its exit status; a second wait must fail with `ECHILD`. The pre-fix runtime reports `unreaped worker PID: FAIL` with `reused=1` and `waited=-1`. After reaping, the test recycles the PID, registers an ordinary thread and sends SIGINT through `ios_killpid`. The signal handler must run without cancelling the ordinary thread. The thread explicitly unblocks SIGINT because the host may pass a blocked mask.
+
+Run the same command with `exhaust` to fill the worker PID range with completed, unreaped workers. An ordinary `ios_fork` must still allocate a command slot while the worker range is saturated. Saturated worker spawn returns `EAGAIN` before broker admission: both a valid and an invalid worker cwd get the same error, and a rejected command cannot create its marker. After one reap, a broker rejection must release the only free slot so the next valid spawn can use it. Ordinary allocation must work again after the remaining reap calls. Run with `full-wait` to verify the public `ios_full_waitpid` path used by stock SSH consumes status and releases the reservation: a later `ios_wait4` returns `ECHILD`. Run with `full-wait-flags` to check that standard stop and continue flags remain accepted for a termination-only worker, while an unknown flag returns `EINVAL` without consuming the child.
 
 `spawn-registration.m` uses an external `pthread_create` scheduling interposer (`spawn-thread-start-hook.c`) to complete an older public PID immediately before a strict child thread starts. Expected: the returned child is registered, bounded WNOHANG polling returns that child and status 0. It also checks that the older PID completed, so an inactive interposer cannot produce a pass. A second run with argument `fail` makes that OS call return EAGAIN and verifies the reserved child slot is released. These guard registration and error cleanup against changes to the global current PID. The hook changes the OS scheduling boundary; ios_system is not instrumented.
 
