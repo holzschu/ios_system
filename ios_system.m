@@ -89,6 +89,7 @@ typedef struct _sessionParameters {
     FILE* stderr;
     FILE* tty;
     FILE* commandTTY;
+    FILE* splitCommandTTYInput;
     FILE* secretInput; // Borrowed from the nested worker; never protocol stdin.
     bool nativeTTY; // Native jobs use the actual descriptor terminal state.
     const void* context;
@@ -118,6 +119,7 @@ static void initSessionParameters(sessionParameters* sp) {
     sp->stderr = stderr;
     sp->tty = stdin;
     sp->commandTTY = NULL;
+    sp->splitCommandTTYInput = NULL;
     sp->secretInput = NULL;
     sp->nativeTTY = false;
     sp->context = nil;
@@ -3656,7 +3658,20 @@ FILE *ios_getSecretInput(void) {
 }
 
 void ios_setCommandTTY(FILE* tty) {
-    if (currentSession != NULL) currentSession->commandTTY = tty;
+    if (currentSession == NULL) return;
+    currentSession->splitCommandTTYInput = NULL;
+    currentSession->commandTTY = tty;
+}
+
+void ios_setSplitCommandTTY(FILE* input, FILE* output) {
+    if (currentSession == NULL) return;
+    currentSession->splitCommandTTYInput = output == NULL ? NULL : input;
+    currentSession->commandTTY = input == NULL ? NULL : output;
+}
+
+int ios_getSplitCommandTTYInput(void) {
+    if (currentSession == NULL || currentSession->splitCommandTTYInput == NULL) return -1;
+    return fileno(currentSession->splitCommandTTYInput);
 }
 
 int ios_getCommandTTY(void) {
