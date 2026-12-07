@@ -3887,6 +3887,20 @@ static bool isBackgroundCommand(char* command) {
     return false;
 }
 
+// Detection needs only the "#!" line or the "\0asm" WebAssembly signature. Reading whole files made a 46 MB
+// WebAssembly command exceed the 35 MB memory limit of the a-Shell shell worker that resolved it.
+static NSData* commandFileStart(NSString* path) {
+    FILE* file = fopen(path.fileSystemRepresentation, "r");
+    if (file == NULL) return nil;
+    char buffer[4096];
+    size_t length = fread(buffer, 1, sizeof(buffer), file);
+    fclose(file);
+    // Stop at the end of the first line so a cut multibyte character cannot fail the string conversion.
+    char* newline = memchr(buffer, '\n', length);
+    if (newline != NULL) length = newline - buffer;
+    return [NSData dataWithBytes:buffer length:length];
+}
+
 NSString* beforeScriptCommandName(NSString* scriptName) {
     // scans the PATH for a binary that has the name script and non-null size,
     // checks whether it has wasm signature, if so insert "wasm" before script name.
@@ -3924,7 +3938,7 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
         // At this point the file exists, is a file.
         if (!isRealCommand(locationName.UTF8String)) // if it's one of our fake commands, search is over.
             return NULL;
-        NSData *data = [NSData dataWithContentsOfFile:locationName]; // You have the data. Conversion to String probably failed.
+        NSData *data = commandFileStart(locationName);
         NSString *fileContent = [[NSString alloc]initWithData:data encoding:NSUTF8StringEncoding];
         if ((fileContent == nil) && (data.length > 0)) {
             // Conversion to string failed with UTF8. Try with Ascii as a backup:
@@ -4568,7 +4582,7 @@ int ios_system(const char* inputCmd) {
                     } else {
                         if (isRealCommand(locationName.UTF8String)) {
                             cmdIsReal = true;
-                            NSData *data = [NSData dataWithContentsOfFile:locationName]; // You have the data. Conversion to String probably failed.
+                            NSData *data = commandFileStart(locationName);
                             NSString *fileContent = [[NSString alloc]initWithData:data encoding:NSUTF8StringEncoding];
                             if ((fileContent == nil) && (data.length > 0)) {
                                 // Conversion to string failed with UTF8. Try with Ascii as a backup:

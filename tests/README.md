@@ -410,3 +410,19 @@ bash tests/mandoc-worker-pager.sh "$SIMULATOR_UDID"
 ```
 
 The test replaces `.profile` for one launch and works in a new `Documents/mandoc-worker-pager-XXXXXX` directory; afterwards it restores `.profile` and the mode of `tmp` and removes that directory. It refuses a `.profile` that is a symlink. Do not run two copies against the same app. A passing run prints `status=0` and `MANDOC_WORKER_PAGER_PASS`; it requires the LS(1) page, a pager file in the `TMPDIR` the worker reports, and a clean restore. The published Auxiliary mandoc writes the pager files to `$HOME/tmp`, does not check `tag_init()` for failure and prints `segmentation fault`; with the recipe before this change `man` prints `cannot create pager temporary files` and exits with status 6. Both print `MANDOC_WORKER_PAGER_FAIL`.
+# WebAssembly command detection
+
+`command-sniff.m` puts a 64 MB WebAssembly file without a `.wasm` suffix in `PATH` and runs it through `ios_system`, once by name (`direct`) and once from a `#! bigtool` script (`shebang`). A test `wasm` command records the module path it receives. The test passes when that path is the module and the process's peak physical footprint grows by less than 16 MB. In a-Shell, commands run in shell worker extensions with a memory limit of about 35 MB, so reading a large module there to find its signature kills the worker.
+
+Build the framework as above, then compile and run each case on an owned Simulator, in a directory that does not exist yet:
+
+```sh
+mkdir -p .build/command-sniff/Frameworks
+cp -R .build/window-size/Release-iphonesimulator/ios_system.framework .build/command-sniff/Frameworks/
+cp Resources/commandDictionary.plist .build/command-sniff/
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -isysroot "$(xcrun --sdk iphonesimulator --show-sdk-path)" -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror -I ios_system -I . -F .build/command-sniff/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/command-sniff.m -o .build/command-sniff/command-sniff
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/command-sniff/command-sniff" direct "$PWD/.build/command-sniff/run-direct"
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/command-sniff/command-sniff" shebang "$PWD/.build/command-sniff/run-shebang"
+```
+
+Each case exits 0 and prints `PASS` with a peak growth of a few hundred KB. Before the bounded read, both cases print `FAIL` with a growth of about 192 MB: the whole file, plus its conversion to a string. Delete the run directories afterwards; each holds the 64 MB module.
