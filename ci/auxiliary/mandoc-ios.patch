@@ -166,7 +166,7 @@ index b91c158..e74a3f6 100644
 +	return pager_pid;
  }
 diff --git i/tag.c w/tag.c
-index 473ea7b..9a5cd7b 100644
+index 473ea7b..0dd461a 100644
 --- i/tag.c
 +++ w/tag.c
 @@ -17,6 +17,9 @@
@@ -188,14 +188,14 @@ index 473ea7b..9a5cd7b 100644
  static struct ohash	 tag_data;
  static struct tag_files	 tag_files;
  
-@@ -56,49 +57,36 @@ static struct tag_files	 tag_files;
+@@ -56,49 +57,42 @@ static struct tag_files	 tag_files;
  struct tag_files *
  tag_init(void)
  {
 -	struct sigaction	 sa;
 -	int			 ofd;
 +	FILE			*output;
-+	const char		*home;
++	const char		*base;
 +	char			 tmpdir[PATH_MAX];
 +	int			 ofd, len;
  
@@ -212,11 +212,14 @@ index 473ea7b..9a5cd7b 100644
 -	sigaction(SIGINT, &sa, NULL);
 -	sigaction(SIGTERM, &sa, NULL);
 -
--	/*
+ 	/*
 -	 * POSIX requires that a process calling tcsetpgrp(3)
 -	 * from the background gets a SIGTTOU signal.
 -	 * In that case, do not stop.
--	 */
++	 * Use command-local streams and sandbox-writable temporary files.
++	 * Prefer TMPDIR: a shell worker extension cannot write $HOME/tmp,
++	 * and its TMPDIR names the extension's own temporary directory.
+ 	 */
 -
 -	sa.sa_handler = SIG_IGN;
 -	sigaction(SIGTTOU, &sa, NULL);
@@ -224,12 +227,13 @@ index 473ea7b..9a5cd7b 100644
 -	/* Save the original standard output for use by the pager. */
 -
 -	if ((tag_files.ofd = dup(STDOUT_FILENO)) == -1)
-+	/* Use command-local streams and sandbox-writable temporary files. */
 +	tag_files.ofd = -1;
-+	home = getenv("HOME");
-+	if (home == NULL || *home == '\0')
++	if ((base = getenv("TMPDIR")) != NULL && *base != '\0')
++		len = snprintf(tmpdir, sizeof(tmpdir), "%s", base);
++	else if ((base = getenv("HOME")) != NULL && *base != '\0')
++		len = snprintf(tmpdir, sizeof(tmpdir), "%s/tmp", base);
++	else
 +		goto fail;
-+	len = snprintf(tmpdir, sizeof(tmpdir), "%s/tmp", home);
 +	if (len < 0 || len >= (int)sizeof(tmpdir) ||
 +	    snprintf(tag_files.ofn, sizeof(tag_files.ofn),
 +	    "%s/man.XXXXXXXXXX", tmpdir) >= (int)sizeof(tag_files.ofn) ||
@@ -257,7 +261,7 @@ index 473ea7b..9a5cd7b 100644
  
  	/*
  	 * Set up the ohash table to collect output line numbers
-@@ -109,13 +97,14 @@ tag_init(void)
+@@ -109,13 +103,14 @@ tag_init(void)
  	return &tag_files;
  
  fail:
@@ -277,7 +281,7 @@ index 473ea7b..9a5cd7b 100644
  	*tag_files.ofn = '\0';
  	*tag_files.tfn = '\0';
  	tag_files.ofd = -1;
-@@ -246,32 +235,8 @@ tag_write(void)
+@@ -246,32 +241,8 @@ tag_write(void)
  void
  tag_unlink(void)
  {

@@ -401,3 +401,12 @@ Expected:
 - `--worker badstream`: the second fault crashes the process (`simctl spawn` exits 139, the crash report's triggered thread is in `funlockfile`) instead of hanging (exit 124).
 - `--worker stdio`: `status=139`, `alive`, exit 0. Before the fix the dead command kept the stream locked, the shell never got control back and the host exited 124 on its alarm.
 - `--worker pipe`: one `pipe error`, then `segmentation fault`, `status=139`, `alive`, exit 0. Before the fix the SIGPIPE used up the handler's only call, so the handler returned on the SIGSEGV without ending the command and the host exited 124 on its alarm.
+# mandoc pager in a worker
+
+`mandoc-worker-pager.sh` runs `man ls` with a pager in a tmux pane of an installed a-Shell mini on an arm64 iOS Simulator. A pane runs in a shell worker extension, whose `HOME` is the app's container and whose `TMPDIR` is the extension's `NSTemporaryDirectory()`: its own `tmp` on a device, the Simulator's shared `data/tmp` on a Simulator. On a device the worker cannot write the app's `$HOME/tmp`; the Simulator does not enforce that, so the test makes the app's `tmp` read-only for the run and restores it afterwards. The test stops a-Shell mini on that Simulator before it starts and again when it finishes. Install the app with the mandoc framework under test, with the worker extensions signed for the app group (tmux needs it), boot the Simulator, then run:
+
+```sh
+bash tests/mandoc-worker-pager.sh "$SIMULATOR_UDID"
+```
+
+The test replaces `.profile` for one launch and works in a new `Documents/mandoc-worker-pager-XXXXXX` directory; afterwards it restores `.profile` and the mode of `tmp` and removes that directory. It refuses a `.profile` that is a symlink. Do not run two copies against the same app. A passing run prints `status=0` and `MANDOC_WORKER_PAGER_PASS`; it requires the LS(1) page, a pager file in the `TMPDIR` the worker reports, and a clean restore. The published Auxiliary mandoc writes the pager files to `$HOME/tmp`, does not check `tag_init()` for failure and prints `segmentation fault`; with the recipe before this change `man` prints `cannot create pager temporary files` and exits with status 6. Both print `MANDOC_WORKER_PAGER_FAIL`.
