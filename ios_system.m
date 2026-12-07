@@ -3901,6 +3901,12 @@ static NSData* commandFileStart(NSString* path) {
     return [NSData dataWithBytes:buffer length:length];
 }
 
+static size_t fileSize(NSString* fileName) {
+    NSDictionary* fileAttributes = [NSFileManager.defaultManager attributesOfItemAtPath: fileName error: nil];
+    return [fileAttributes fileSize];
+    // ios_log("Detected file size for %{public}@: %{public}lx", locationName, size);
+}
+
 NSString* beforeScriptCommandName(NSString* scriptName) {
     // scans the PATH for a binary that has the name script and non-null size,
     // checks whether it has wasm signature, if so insert "wasm" before script name.
@@ -4143,6 +4149,7 @@ int ios_system(const char* inputCmd) {
     params->numInterpreter = 0;
     params->webAssemblyOrder = 0;
     params->storeMainThread = false;
+    params->workerEligible = true;
 
     params->context = thread_context;
   
@@ -4548,6 +4555,9 @@ int ios_system(const char* inputCmd) {
                     } else
                         // if (cmdIsAFile) we are now ready to execute this file:
                         locationName = commandName;
+                    if (fileSize(locationName) > 30 * 1024 * 1024) {
+                        params->workerEligible = false;
+                    }
                     if (enableLLVMInterpreter && (([locationName hasSuffix:@".bc"]) || ([locationName hasSuffix:@".ll"]))) {
                         // CLANG bitcode. insert lli in front of argument list:
                         argc += 1;
@@ -4652,7 +4662,7 @@ int ios_system(const char* inputCmd) {
                                 }
                             } else {
                                 // Detect WebAssembly file signature: '\0asm' (begins with 0, so not a string)
-                                if ((data.length >0) && (((char*)data.bytes)[0] == 0)) {
+                                if ((data.length > 0) && (((char*)data.bytes)[0] == 0)) {
                                     // fileContent = [[NSString alloc]initWithData:data encoding:NSASCIIStringEncoding];
                                     NSRange signatureRange = NSMakeRange(1, 3);
                                     firstLine = [fileContent substringWithRange:signatureRange];
@@ -5078,7 +5088,7 @@ int ios_system(const char* inputCmd) {
             long rootPid = rootMarker ? strtol(rootMarker, &rootEnd, 10) : -1;
             bool workerRoot = rootMarker && rootEnd != rootMarker && *rootEnd == '\0' &&
                 rootPid >= 0 && params->pid >= 0 && rootPid == params->pid;
-            params->workerEligible = workerRequired(commandName.UTF8String)
+            params->workerEligible = params->workerEligible && workerRequired(commandName.UTF8String)
                 ? (spawnedChild || !workerRoot)
                 : workerWanted(commandName.UTF8String) &&
                     (spawnedChild || ios_getenv("ASHELL_WORKER_PID") == NULL);
