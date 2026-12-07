@@ -14,7 +14,9 @@
 #include "ios_system.h"
 #include <os/log.h>
 
-// Log messages go to the unified log, subsystem AsheKube.a-Shell, category ios_system.
+// Log messages go to the unified log, category ios_system. The subsystem is the Info.plist value of
+// iOS_system_log_subsystem, else the app's bundle identifier (an app extension uses its containing
+// app's, which prefixes its own), else ios_system.
 // NSLog keeps its format, so a device shows every %s and %@ argument as <private>:
 // paths, names and errors are marked %{public}. A command line can carry a password
 // or a token (curl -u user:password, VAR=value), so only its first word is public, and only
@@ -23,7 +25,19 @@
 static os_log_t ios_systemLog(void) {
     static os_log_t systemLog;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ systemLog = os_log_create("AsheKube.a-Shell", "ios_system"); });
+    dispatch_once(&once, ^{
+        NSBundle* bundle = [NSBundle mainBundle];
+        NSString* subsystem = [bundle objectForInfoDictionaryKey:@"iOS_system_log_subsystem"];
+        if (![subsystem isKindOfClass:[NSString class]] || (subsystem.length == 0)) {
+            subsystem = bundle.bundleIdentifier;
+            if ((subsystem != nil) && [bundle.bundlePath hasSuffix:@".appex"]) {
+                NSRange lastDot = [subsystem rangeOfString:@"." options:NSBackwardsSearch];
+                if (lastDot.location != NSNotFound) subsystem = [subsystem substringToIndex:lastDot.location];
+            }
+        }
+        if (subsystem.length == 0) subsystem = @"ios_system";
+        systemLog = os_log_create(subsystem.UTF8String, "ios_system");
+    });
     return systemLog;
 }
 #define ios_log(format, ...) os_log(ios_systemLog(), format, ##__VA_ARGS__)
@@ -1765,24 +1779,34 @@ static NSString* miniRoot = nil; // limit operations to below a certain director
 static NSArray<NSString*> *allowedPaths = nil;
 static NSDictionary *commandList = nil;
 
+// do recompute directoriesInPath only if $PATH has changed
+static NSString* fullCommandPath = @"";
+static NSArray *directoriesInPath;
+
 // For COMMAND_LOG_ARGS: length of the command's first word with the blanks before it,
-// or 0 unless that word, without a leading backslash, is a known command.
+// or 0 unless that word, without a leading backslash, is a known command or names a file
+// in a $PATH directory, as wasm commands in ~/Documents/bin do.
 static int commandLogLength(const char* command) {
     int start = 0;
-    if ((command == NULL) || (commandList == nil)) return 0;
+    if (command == NULL) return 0;
     while ((command[start] == ' ') || (command[start] == '\t')) start++;
     int length = start + (int)strcspn(command + start, " \t\r\n;|&<>()`'\"");
     const char* name = command + start;
     if (name[0] == '\\') name++;
     NSString* commandName = [[NSString alloc] initWithBytes:name length:command + length - name encoding:NSUTF8StringEncoding];
-    if ((commandName == nil) || (commandList[commandName] == nil)) return 0;
-    return length;
+    if ((commandName.length == 0) || [commandName containsString:@"/"]) return 0;
+    if (commandList[commandName] != nil) return length;
+    for (NSString* path in directoriesInPath) {
+        NSString* file = [path stringByAppendingPathComponent:commandName];
+        for (NSString* suffix in @[@"", @".wasm", @".wasm3"]) {
+            BOOL isDir = NO;
+            if ([NSFileManager.defaultManager fileExistsAtPath:[file stringByAppendingString:suffix] isDirectory:&isDir] && !isDir) return length;
+        }
+    }
+    return 0;
 }
 
 NSArray *backgroundCommandList = nil;
-// do recompute directoriesInPath only if $PATH has changed
-static NSString* fullCommandPath = @"";
-static NSArray *directoriesInPath;
 
 void initializeEnvironment(void) {
     // setup a few useful environment variables
