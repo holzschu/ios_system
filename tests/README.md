@@ -386,6 +386,21 @@ The test starts one macOS `/usr/sbin/sshd` with `internal-sftp` on a temporary l
 
 Use `--controls` with AXe installed to test the paired a-Shell worker protocol on the same fixture. The driver verifies that a local `sleep` has started before Ctrl-C and that `cat` opens its output before supplying a line and pressing Ctrl-D. After each key the same SFTP connection must answer `pwd`. Ctrl-D must preserve exact input bytes with or without a final newline, and an immediately typed `pwd` must stay with SFTP rather than reaching `cat`. Ctrl-C must report status 130. The idle cases check that both keys still return to the local a-Shell prompt when no escape is active. The driver reads these results from files rather than screenshots.
 
+# Worker crash handler
+
+`crash-handler.m` runs the registered command `crash-handler shell VARIANT` through `ios_fork`, `ios_system` and `ios_waitpid`. That command plays the shell: it runs `crash-handler VARIANT` as a child, waits for it, then prints `status=N` and `alive`. `fault` dereferences NULL on the child's command thread; `thread` does it on a thread the child creates and joins; `stdio` faults inside `fprintf` to the stdout it shares with the shell, holding that stream's lock; `nullout` sets `thread_stdout` to NULL before it faults; `badstream` sets `thread_stdin` to an invalid pointer, so ending the command faults again; `pipe` raises SIGPIPE twice, then dereferences NULL. `--worker` sets `ASHELL_WORKER_PID`, as a-Shell shell workers do. The host prints the command's stdout and stderr; exit 124 means the shell never got control back.
+
+Build it like `signal-handlers.m`, with `-I .` for `ios_spawn.h`, the command built from `tests/crash-handler-command.c` as `@rpath/CrashHandler.framework/CrashHandler`, and `crash-handler` → `["@rpath/CrashHandler.framework/CrashHandler","crash_handler_main","","none"]` in `commandDictionary.plist`. Run each row with `xcrun simctl spawn "$SIMULATOR_UDID" .build/crash-handler/crash-handler [--worker] fault|thread|stdio|nullout|badstream|pipe`.
+
+Expected:
+
+- `fault` and `thread` (the app process): unchanged, `status=1` with `segmentation fault`, and `status=0` (the thread fault is swallowed). `stdio`, `nullout`, `badstream` and `pipe` still exit 124 there: the app process keeps its old handler.
+- `--worker fault`: `status=139`, `alive`, exit 0. Before the fix the shell got `status=1`.
+- `--worker thread`: the process dies by SIGSEGV (`simctl spawn` exits 139) and a `crash-handler-*.ips` in `~/Library/Logs/DiagnosticReports` shows the triggered thread in `fault`. Before the fix the fault was swallowed and the shell got `status=0`.
+- `--worker nullout`: `status=139`, `alive`, exit 0. Before the fix, ending the command faulted on the NULL stream inside the handler, where SIGSEGV is blocked, and the thread hung (exit 124). This models the `man ls` hang with a read-only `$HOME/tmp`.
+- `--worker badstream`: the second fault crashes the process (`simctl spawn` exits 139, the crash report's triggered thread is in `funlockfile`) instead of hanging (exit 124).
+- `--worker stdio`: `status=139`, `alive`, exit 0. Before the fix the dead command kept the stream locked, the shell never got control back and the host exited 124 on its alarm.
+- `--worker pipe`: one `pipe error`, then `segmentation fault`, `status=139`, `alive`, exit 0. Before the fix the SIGPIPE used up the handler's only call, so the handler returned on the SIGSEGV without ending the command and the host exited 124 on its alarm.
 # mandoc pager in a worker
 
 `mandoc-worker-pager.sh` runs `man ls` with a pager in a tmux pane of an installed a-Shell mini on an arm64 iOS Simulator. A pane runs in a shell worker extension, whose `HOME` is the app's container and whose `TMPDIR` is the extension's `NSTemporaryDirectory()`: its own `tmp` on a device, the Simulator's shared `data/tmp` on a Simulator. On a device the worker cannot write the app's `$HOME/tmp`; the Simulator does not enforce that, so the test makes the app's `tmp` read-only for the run and restores it afterwards. The test stops a-Shell mini on that Simulator before it starts and again when it finishes. Install the app with the mandoc framework under test, with the worker extensions signed for the app group (tmux needs it), boot the Simulator, then run:
