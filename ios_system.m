@@ -961,10 +961,55 @@ static void cleanup_function(void* parameters) {
 
 // Avoir calling crash_handler several times:
 static __thread bool crash_handler_called = false;
+// Set on threads started by run_function; threads a command creates itself stay false.
+static __thread bool crash_command_thread = false;
+// a-Shell shell workers run one shell per extension process (ASHELL_WORKER_PID). Every command
+// thread stores the same value, so it is atomic.
+static atomic_bool crash_in_worker = false;
+// A worker reports a broken pipe once per thread; it does not count as the command's first fault.
+static __thread bool crash_pipe_reported = false;
+// The handler runs with its signal blocked. A fault while it is blocked is never delivered and
+// the thread hangs, so unblock it before anything that can fault again.
+static void crash_unblock(int sig) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, sig);
+    pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
+}
 void crash_handler(int sig) {
+    bool worker = crash_in_worker;
+    if (worker && sig == SIGPIPE) {
+        if (thread_stderr == NULL) thread_stderr = stderr;
+        if (!crash_pipe_reported) fputs("pipe error\n", thread_stderr);
+        crash_pipe_reported = true;
+        return;
+    }
+    if (worker && (!crash_command_thread || crash_handler_called)) {
+        // Only a command thread can end on its own. Ending any other thread, or faulting again
+        // while ending, leaves the shell waiting forever. A worker can die without the app:
+        // crash it, so the host sees the loss. The raised signal stays pending until this
+        // handler returns, so the crash report shows the faulting frame, not this handler.
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
     if (thread_stderr == NULL) thread_stderr = stderr;
     if (!crash_handler_called) {
         crash_handler_called = true;
+        if (worker) {
+            // From here on a second fault crashes the worker (see above).
+            crash_unblock(sig);
+            // Ending the command flushes its streams; one it left NULL would fault again there.
+            if (thread_stdin == NULL) thread_stdin = stdin;
+            if (thread_stdout == NULL) thread_stdout = stdout;
+            // A fault inside stdio leaves the stream locked by this thread, and the shell writing
+            // to the same stream would block forever. Release them before writing the message.
+            // FILE locks are recursive: unlocks by a thread that does not own the lock, or beyond
+            // its depth, are ignored.
+            FILE *streams[] = {thread_stdin, thread_stdout, thread_stderr};
+            for (int i = 0; i < 3; i++)
+                for (int depth = 0; depth < 16; depth++) funlockfile(streams[i]);
+        }
         if (sig == SIGSEGV) {
             fputs("segmentation fault\n", thread_stderr);
         } else if (sig == SIGBUS) {
@@ -973,7 +1018,8 @@ void crash_handler(int sig) {
             fputs("pipe error\n", thread_stderr);
             return;
         }
-        ios_exit(1);
+        // In a worker the shell reports a fatal signal like a killed process.
+        ios_exit(worker ? 128 + sig : 1);
     }
 }
 
@@ -1614,6 +1660,8 @@ static void* run_function(void* parameters) {
         if (currentSession != nil) currentSession->activePager = TRUE;
     }
 
+    crash_command_thread = true;
+    crash_in_worker = getenv("ASHELL_WORKER_PID") != NULL;
     signal(SIGSEGV, crash_handler);
     signal(SIGBUS, crash_handler);
     signal(SIGPIPE, crash_handler);
