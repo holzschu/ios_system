@@ -1310,25 +1310,35 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
             }
         }
         char **environment = environmentVariables(p->pid >= 0 ? p->pid : ios_currentPid());
-        char **hostEnvironment = NULL;
-        if (host) {
-            size_t count = 0, copied = 0;
-            while (environment && environment[count]) count++;
-            hostEnvironment = calloc(count + 2, sizeof(char *));
-            if (!hostEnvironment) {
+        // options.tty covers all three streams. When only the output of a host command is redirected
+        // ("glow file.md | less -r"), stdin is still the terminal: say so. With a non-terminal stdin, that
+        // pipeline did not return after q. Never pass on an inherited value.
+        bool stdinTerminal = host && !options.tty && p->stdin && !p->asyncSpawn && ios_isatty(STDIN_FILENO);
+        bool inheritedStdinTerminal = false;
+        size_t count = 0;
+        while (environment && environment[count])
+            if (!strncmp(environment[count++], "ASHELL_IOS_STDIN_TTY=", sizeof("ASHELL_IOS_STDIN_TTY=") - 1))
+                inheritedStdinTerminal = true;
+        char **spawnEnvironment = NULL;
+        if (host || inheritedStdinTerminal) {
+            size_t copied = 0;
+            spawnEnvironment = calloc(count + 3, sizeof(char *));
+            if (!spawnEnvironment) {
                 pthread_setcancelstate(cancellationState, NULL);
                 errno = ENOMEM;
                 return false;
             }
             for (size_t i = 0; i < count; i++)
-                if (strncmp(environment[i], "ASHELL_IOS_SOCKET_INPUT=", sizeof("ASHELL_IOS_SOCKET_INPUT=") - 1))
-                    hostEnvironment[copied++] = environment[i];
-            hostEnvironment[copied] = "ASHELL_IOS_SOCKET_INPUT=1";
-            environment = hostEnvironment;
+                if ((!host || strncmp(environment[i], "ASHELL_IOS_SOCKET_INPUT=", sizeof("ASHELL_IOS_SOCKET_INPUT=") - 1)) &&
+                    strncmp(environment[i], "ASHELL_IOS_STDIN_TTY=", sizeof("ASHELL_IOS_STDIN_TTY=") - 1))
+                    spawnEnvironment[copied++] = environment[i];
+            if (host) spawnEnvironment[copied++] = "ASHELL_IOS_SOCKET_INPUT=1";
+            if (stdinTerminal) spawnEnvironment[copied++] = "ASHELL_IOS_STDIN_TTY=1";
+            environment = spawnEnvironment;
         }
         int spawned = spawn_ex ? spawn_ex(line.UTF8String, cwd, 80, 24, (const char *const *)environment, &options, &fd, &job)
                                : spawn(line.UTF8String, cwd, 80, 24, (const char *const *)environment, &fd, &job);
-        free(hostEnvironment);
+        free(spawnEnvironment);
         if (spawned != 0) {
             errno = spawned;
             pthread_setcancelstate(cancellationState, NULL);
