@@ -36,10 +36,52 @@ static BOOL writeWebAssembly(const char *path, size_t size) {
 
 static void timedOut(int signal) { _Exit(124); }
 
+static BOOL writeFile(const char *directory, const char *name, const char *bytes, size_t length) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    FILE *file = fopen(path, "w");
+    if (file == NULL) return NO;
+    BOOL written = fwrite(bytes, 1, length, file) == length;
+    return fclose(file) == 0 && written;
+}
+
+// Files under 4 bytes are not commands. Longer files whose first line is shorter than the 4-byte "\0asm"
+// signature, or whose 4 bytes decode to fewer than 4 UTF-16 characters, must not be taken for WebAssembly
+// or end the process. A 4-byte signature file is WebAssembly.
+static int shortFiles(const char *bin) {
+    // The scripts run first, so each of the two detection sites fails on its own when it lacks the check.
+    static const struct { const char *name; const char *bytes; size_t length; BOOL wasm; } cases[] = {
+        {"script", "#! nulcut\n", 10, NO},
+        {"utf8script", "#! nulutf8\n", 11, NO},
+        {"empty", "", 0, NO},
+        {"nul1", "\0", 1, NO},
+        {"nul2", "\0a", 2, NO},
+        {"nul3", "\0as", 3, NO},
+        {"nulcut", "\0a\nsm", 5, NO},
+        {"short", "#!", 2, NO},
+        {"sig4", "\0asm", 4, YES},
+        {"nulnl", "\0\nasm", 5, NO},
+        {"nulutf8", "\0\xc3\xa9" "a", 4, NO},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        if (!writeFile(bin, cases[i].name, cases[i].bytes, cases[i].length)) return 2;
+    int failures = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char expected[PATH_MAX];
+        snprintf(expected, sizeof(expected), "%s/%s", bin, cases[i].name);
+        received[0] = '\0';
+        ios_system(cases[i].name);
+        BOOL routed = cases[i].wasm ? strcmp(received, expected) == 0 : received[0] == '\0';
+        dprintf(STDERR_FILENO, "short %s: wasm argument=%s %s\n", cases[i].name, received, routed ? "PASS" : "FAIL");
+        failures += !routed;
+    }
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
-        // Usage: command-sniff direct|shebang NEW_DIRECTORY
-        if (argc != 3 || (strcmp(argv[1], "direct") && strcmp(argv[1], "shebang"))) return 2;
+        // Usage: command-sniff direct|shebang|short NEW_DIRECTORY
+        if (argc != 3 || (strcmp(argv[1], "direct") && strcmp(argv[1], "shebang") && strcmp(argv[1], "short"))) return 2;
         signal(SIGALRM, timedOut);
         alarm(30);
         char bin[PATH_MAX], module[PATH_MAX], script[PATH_MAX];
@@ -47,6 +89,15 @@ int main(int argc, char **argv) {
         snprintf(module, sizeof(module), "%s/bigtool", bin);
         snprintf(script, sizeof(script), "%s/runbig", bin);
         if (mkdir(argv[2], 0700) || mkdir(bin, 0700)) return 2;
+        if (!strcmp(argv[1], "short")) {
+            initializeEnvironment();
+            replaceCommand(@"wasm", @"wasm_probe_main", false);
+            ios_setenv("PATH", bin, 1);
+            joinMainThread = true;
+            int status = shortFiles(bin);
+            alarm(0);
+            return status;
+        }
         const size_t size = 64 << 20;
         if (!writeWebAssembly(module, size)) return 2;
         FILE *file = fopen(script, "w");
