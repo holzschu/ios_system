@@ -3976,10 +3976,9 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
         }
         NSString* signature;
         // Detect WebAssembly file signature: '\0asm' (begins with 0, so not a string)
-        if ((data.length >0) && (((char*)data.bytes)[0] == 0)) {
-            // fileContent = [[NSString alloc]initWithData:data encoding:NSASCIIStringEncoding];
-            NSRange signatureRange = NSMakeRange(1, 3);
-            signature = [fileContent substringWithRange:signatureRange];
+        // Compare bytes: four bytes can decode to fewer than four characters.
+        if ((data.length >= 4) && (memcmp(data.bytes, "\0asm", 4) == 0)) {
+            signature = @"asm";
         }
         if ([signature isEqualToString:@"asm"]) {
             return [@"wasm " stringByAppendingString:locationName];
@@ -4686,10 +4685,9 @@ int ios_system(const char* inputCmd) {
                                 }
                             } else {
                                 // Detect WebAssembly file signature: '\0asm' (begins with 0, so not a string)
-                                if ((data.length > 0) && (((char*)data.bytes)[0] == 0)) {
-                                    // fileContent = [[NSString alloc]initWithData:data encoding:NSASCIIStringEncoding];
-                                    NSRange signatureRange = NSMakeRange(1, 3);
-                                    firstLine = [fileContent substringWithRange:signatureRange];
+                                // Compare bytes: four bytes can decode to fewer than four characters.
+                                if ((data.length >= 4) && (memcmp(data.bytes, "\0asm", 4) == 0)) {
+                                    firstLine = @"asm";
                                 }
                                 if ([firstLine isEqualToString:@"asm"]) {
                                     // WebAssembly file, identified by signature:

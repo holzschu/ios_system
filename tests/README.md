@@ -426,3 +426,11 @@ xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/command-sniff/command-sniff" s
 ```
 
 Each case exits 0 and prints `PASS` with a peak growth of a few hundred KB. Before the bounded read, both cases print `FAIL` with a growth of about 192 MB: the whole file, plus its conversion to a string. Delete the run directories afterwards; each holds the 64 MB module.
+
+The `short` case puts files of 0 to 3 bytes, files whose first line is 1 or 2 bytes starting with a NUL byte (`\0a\nsm`, `\0\nasm`), a 4-byte file `\0éa` that decodes to 3 characters, scripts `#! nulcut` and `#! nulutf8`, and a 4-byte `\0asm` file in `PATH` and runs each by name, scripts first:
+
+```sh
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/command-sniff/command-sniff" short "$PWD/.build/command-sniff/run-short"
+```
+
+It exits 0 when only the 4-byte `\0asm` file reaches the `wasm` command. Files under 4 bytes never reach detection because `isRealCommand` requires a 4-byte read. The two scripts run first, so their interpreter lookup in `beforeScriptCommandName` is checked before `ios_system` sees the same files by name. If a detection site reads the signature as a 3-character substring of the decoded text, `script` (in `beforeScriptCommandName`) or `nulcut` (in `ios_system`) ends the process with `NSInvalidArgumentException: Range {1, 3} out of bounds; string length 2`. With a byte-length check alone, `utf8script` ends it with `string length 3`, because the 4 bytes of `\0éa` decode to 3 characters.
