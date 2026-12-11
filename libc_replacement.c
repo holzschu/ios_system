@@ -16,6 +16,7 @@
 #include <sys/param.h>
 #include <stdatomic.h>
 #include <dlfcn.h>  // for dlopen()/dlsym()/dlclose()
+#include <os/log.h>
 
 #include "ios_error.h"
 #undef write
@@ -728,8 +729,9 @@ __attribute__ ((optnone)) void ios_waitpid(pid_t pid) {
     // Include the allocated-but-not-started (-1) state and recheck under the
     // notification mutex to avoid losing an exit between the check and wait.
     pthread_mutex_lock(&thread_completion_mutex);
-    while (atomic_load(&thread_ids[pid]) != 0)
+    while (atomic_load(&thread_ids[pid]) != 0) {
         pthread_cond_wait(&thread_completed, &thread_completion_mutex);
+    }
     pthread_mutex_unlock(&thread_completion_mutex);
     // fprintf(stderr, "Returning from ios_waitpid for %d \n", pid);
     return;

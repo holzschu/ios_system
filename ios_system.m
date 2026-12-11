@@ -495,7 +495,9 @@ pid_t ios_wait4(pid_t pid, int *status, int options, struct rusage *usage, int *
     bool spawned = pidWasSpawned[pid];
     pthread_mutex_unlock(&pidUsageMutex);
     if (!spawned) { errno = ECHILD; return -1; }
-    if (options == WNOHANG && ios_getThreadId(pid) != 0) return 0;
+    if (options == WNOHANG && ios_getThreadId(pid) != 0) {
+        return 0;
+    }
     ios_waitpid(pid);
     int result = ios_pidStatus(pid);
     if (result < 0) { errno = ECHILD; return -1; }
@@ -1775,6 +1777,7 @@ static void* run_function(void* parameters) {
       ios_log("Name: %{public}@", exception.name);
       ios_log("Reason: %@", exception.reason );
         fprintf(thread_stderr, "Command %s was interrupted because it triggered a system exception: %s: %s\n", p->argv[0], exception.name.UTF8String, exception.reason.UTF8String);
+        fflush(thread_stderr);
       return NULL;
     }
     @finally
@@ -2218,16 +2221,19 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
   // Check for permission and existence:
   if (![fileManager fileExistsAtPath:newDir isDirectory:&isDir]) {
     fprintf(thread_stderr, "cd: %s: no such file or directory\n", [newDir UTF8String]);
+    fflush(thread_stderr);
     return;
   }
   if (!isDir) {
     fprintf(thread_stderr, "cd: %s: not a directory\n", [newDir UTF8String]);
+    fflush(thread_stderr);
     return;
   }
 
   if (![fileManager isReadableFileAtPath:newDir] ||
       ![fileManager changeCurrentDirectoryPath:newDir]) {
     fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
+    fflush(thread_stderr);
     return;
   }
 
@@ -2243,6 +2249,7 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
   }
   
   fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
+  fflush(thread_stderr);
   // If the user tried to go above the miniRoot, set it to miniRoot
   if ([miniRoot hasPrefix:resultDir]) {
     [fileManager changeCurrentDirectoryPath:miniRoot];
@@ -2460,12 +2467,14 @@ int too_many_scripts(int argc, char** argv) {
     }
     fprintf(thread_stderr, "Too many instances of this command are already running. Please quit some of them or wait for them to end.\n");
     ios_log("%{public}.*s%s: command not found\n", COMMAND_LOG_ARGS(argv[0]));
+    fflush(thread_stderr);
     return currentSession->global_errno;
 }
 
 int command_not_found(int argc, char** argv) {
     // Call an actual command in order to go through run_function / cleanup_function
     fprintf(thread_stderr, "%s: command not found\n", argv[0]);
+    fflush(thread_stderr);
     ios_log("%{public}.*s%s: command not found\n", COMMAND_LOG_ARGS(argv[0]));
     currentSession->global_errno = 127;
     return 127;
@@ -2729,6 +2738,7 @@ int pbpaste(int argc, char** argv) {
         }
     } else {
         fprintf(thread_stderr, "Usage: pbpaste\nPastes the content of the copy buffer (strings or urls).");
+        fflush(thread_stderr);
     }
     return 1;
 }
@@ -2756,6 +2766,7 @@ int pbcopy(int argc, char** argv) {
     } else {
         if ((argv[1][0] == '-') && ((strcmp(argv[1], "-h") == 0) || (strcmp(argv[1], "--help") == 0))) {
             fprintf(thread_stderr, "Usage: pbcopy arguments\ncommand > pbcopy\nCopies either its arguments or input to the copy buffer.");
+            fflush(thread_stderr);
             return 0;
         }
         // threre are arguments, concatenate and paste:
@@ -2805,6 +2816,7 @@ int alias_main(int argc, char** argv) {
             fprintf(thread_stderr, "alias: unrecognized option %s\n", argv[1]);
         }
         fprintf(thread_stderr, "%s\n", usage.UTF8String);
+        fflush(thread_stderr);
         return 0;
     }
     char* equalSign = strchr(argv[1], '=');
@@ -2883,6 +2895,7 @@ int alias_main(int argc, char** argv) {
     NSString* position = @"";
     if (([commandArray containsObject:@"!^"]) && ([commandArray containsObject:@"!*"])) {
         fprintf(thread_stderr, "alias: can't pecify both !^ and !*, sorry.\n", argv[1]);
+        fflush(thread_stderr);
         return 1;
     } else if ([commandArray containsObject:@"!^"]) {
         position = @"afterFirst";
@@ -2954,6 +2967,7 @@ int unalias_main(int argc, char** argv) {
     }
     if ((argc == 1) || ((argv[1][0] == '-') && (strncmp(argv[1], "-a", 2) != 0))) {
         fprintf(thread_stderr, "%s\n", usage.UTF8String);
+        fflush(thread_stderr);
         return 0;
     }
     if (strncmp(argv[1], "-a", 2) == 0) {
@@ -3033,6 +3047,7 @@ int sh_main(int argc, char** argv) {
         fprintf(thread_stderr, "Usage: sh [-flags] [VAR=value] command: executes command (all flags are ignored, environment variable VAR is set to value).\n");
         fprintf(thread_stderr, "       sh [-flags] command1 && command2 [&& command3 && ...]: executes the commands, in order, until one returns error.\n");
         fprintf(thread_stderr, "       sh [-flags] command1 || command2 [|| command3 || ...]: executes the commands, in order, until one returns OK.\n");
+        fflush(thread_stderr);
         argv[0][0] = 'h'; // prevent termination in cleanup_function
         return 0;
     }
@@ -3086,6 +3101,7 @@ int sh_main(int argc, char** argv) {
         if (runningShellSession != NULL) {
             if ((runningShellSession->lastThreadId != 0) && (runningShellSession->lastThreadId != pthread_self())) {
                 fprintf(thread_stderr, "Sorry, you cannot run sh while another sh command is running\n");
+                fflush(thread_stderr);
                 ios_log("There is another sh session running: last_thread= %p", runningShellSession->lastThreadId);
                 argv[0][0] = 'h'; // prevent termination in cleanup_function
                 return 1;
@@ -3935,12 +3951,6 @@ static NSData* commandFileStart(NSString* path) {
     return [NSData dataWithBytes:buffer length:length];
 }
 
-static size_t fileSize(NSString* fileName) {
-    NSDictionary* fileAttributes = [NSFileManager.defaultManager attributesOfItemAtPath: fileName error: nil];
-    return [fileAttributes fileSize];
-    // ios_log("Detected file size for %{public}@: %{public}lx", locationName, size);
-}
-
 NSString* beforeScriptCommandName(NSString* scriptName) {
     // scans the PATH for a binary that has the name script and non-null size,
     // checks whether it has wasm signature, if so insert "wasm" before script name.
@@ -4588,9 +4598,6 @@ int ios_system(const char* inputCmd) {
                     } else
                         // if (cmdIsAFile) we are now ready to execute this file:
                         locationName = commandName;
-                    if (fileSize(locationName) > 30 * 1024 * 1024) {
-                        params->workerEligible = false;
-                    }
                     if (enableLLVMInterpreter && (([locationName hasSuffix:@".bc"]) || ([locationName hasSuffix:@".ll"]))) {
                         // CLANG bitcode. insert lli in front of argument list:
                         argc += 1;
@@ -5072,6 +5079,7 @@ int ios_system(const char* inputCmd) {
                 if (handle == NULL) {
                     char* errorLoading = strdup(dlerror());
                     fprintf(thread_stderr, "Failed loading %s from %s, cause = %s\n", commandName.UTF8String, libraryName.UTF8String, errorLoading);
+                    fflush(thread_stderr);
                     ios_log("Failed loading %{public}s from %{public}s, cause = %{public}s\n", commandName.UTF8String, libraryName.UTF8String, errorLoading);
                     NSString* fileLocation = [[NSBundle mainBundle] pathForResource:libraryName ofType:nil];
                     free(errorLoading);
@@ -5084,6 +5092,7 @@ int ios_system(const char* inputCmd) {
                     if (function == NULL) {
                         char* errorLoading = strdup(dlerror());
                         fprintf(thread_stderr, "Failed loading %s from %s, cause = %s\n", functionName.UTF8String, libraryName.UTF8String, errorLoading);
+                        fflush(thread_stderr);
                         ios_log("Failed loading %{public}s from %{public}s, cause = %{public}s\n", commandName.UTF8String, libraryName.UTF8String, errorLoading);
                         free(errorLoading);
                     }
