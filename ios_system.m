@@ -4192,7 +4192,6 @@ int ios_system(const char* inputCmd) {
     params->numInterpreter = 0;
     params->webAssemblyOrder = 0;
     params->storeMainThread = false;
-    params->workerEligible = true;
 
     params->context = thread_context;
   
@@ -5129,7 +5128,7 @@ int ios_system(const char* inputCmd) {
             long rootPid = rootMarker ? strtol(rootMarker, &rootEnd, 10) : -1;
             bool workerRoot = rootMarker && rootEnd != rootMarker && *rootEnd == '\0' &&
                 rootPid >= 0 && params->pid >= 0 && rootPid == params->pid;
-            params->workerEligible = params->workerEligible && workerRequired(commandName.UTF8String)
+            params->workerEligible = workerRequired(commandName.UTF8String)
                 ? (spawnedChild || !workerRoot)
                 : workerWanted(commandName.UTF8String) &&
                     (spawnedChild || ios_getenv("ASHELL_WORKER_PID") == NULL);
