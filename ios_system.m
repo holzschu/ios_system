@@ -13,6 +13,38 @@
 #import <UIKit/UIKit.h>
 
 #include "ios_system.h"
+#include <os/log.h>
+
+// Log messages go to the unified log, category ios_system. The subsystem is the Info.plist value of
+// iOS_system_log_subsystem, else the app's bundle identifier (an app extension uses its containing
+// app's, which prefixes its own), else ios_system.
+// NSLog keeps its format, so a device shows every %s and %@ argument as <private>:
+// paths, names and errors are marked %{public}. A command line can carry a password
+// or a token (curl -u user:password, VAR=value), so only its first word is public, and only
+// when it names a command (a mistyped password does not):
+// "%{public}.*s%s" with COMMAND_LOG_ARGS(command) logs that word, then the private rest.
+static os_log_t ios_systemLog(void) {
+    static os_log_t systemLog;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSBundle* bundle = [NSBundle mainBundle];
+        NSString* subsystem = [bundle objectForInfoDictionaryKey:@"iOS_system_log_subsystem"];
+        if (![subsystem isKindOfClass:[NSString class]] || (subsystem.length == 0)) {
+            subsystem = bundle.bundleIdentifier;
+            if ((subsystem != nil) && [bundle.bundlePath hasSuffix:@".appex"]) {
+                NSRange lastDot = [subsystem rangeOfString:@"." options:NSBackwardsSearch];
+                if (lastDot.location != NSNotFound) subsystem = [subsystem substringToIndex:lastDot.location];
+            }
+        }
+        if (subsystem.length == 0) subsystem = @"ios_system";
+        systemLog = os_log_create(subsystem.UTF8String, "ios_system");
+    });
+    return systemLog;
+}
+#define ios_log(format, ...) os_log(ios_systemLog(), format, ##__VA_ARGS__)
+
+static int commandLogLength(const char* command);
+#define COMMAND_LOG_ARGS(command) commandLogLength(command), ((command) ? (command) : ""), ((command) ? (command) + commandLogLength(command) : "")
 
 // ios_system(cmd): Executes the command in "cmd". The goal is to be a drop-in replacement for system(), as much as possible.
 // We assume cmd is the command. If vim has prepared '/bin/sh -c "(command -arguments) < inputfile > outputfile",
@@ -739,9 +771,9 @@ static void cleanup_function(void* parameters) {
         currentSessionCommandName = currentSession->commandName[0];
     else
         currentSessionCommandName = currentSession->commandName[currentSession->numCommand - 1];
-    NSLog(@"cleanup_function: %s thread_id %x pid: %d stdin %d stdout %d stderr %d isPipeOut %d", commandName, current_thread, ios_currentPid(), fileno(p->stdin), fileno(p->stdout), fileno(p->stderr), p->isPipeOut);
-    NSLog(@"currentSession->commandName: %s root_thread: %x", currentSessionCommandName, currentSession->current_command_root_thread);
-    NSLog(@"Num commands stored: %d", currentSession->numCommand);
+    ios_log("cleanup_function: %{public}.*s%s thread_id %p pid: %d stdin %d stdout %d stderr %d isPipeOut %d", COMMAND_LOG_ARGS(commandName), current_thread, ios_currentPid(), fileno(p->stdin), fileno(p->stdout), fileno(p->stderr), p->isPipeOut);
+    ios_log("currentSession->commandName: %{public}.*s%s root_thread: %p", COMMAND_LOG_ARGS(currentSessionCommandName), currentSession->current_command_root_thread);
+    ios_log("Num commands stored: %d", currentSession->numCommand);
     if (p->commandStarted && ((strcmp(commandName, "less") == 0) || (strcmp(commandName, "more") == 0))) {
         if ((strlen(currentSessionCommandName) > 0)
             && (strcmp(currentSessionCommandName, "less") != 0)
@@ -774,7 +806,7 @@ static void cleanup_function(void* parameters) {
         fflush(thread_stderr);
     }
     // release parameters:
-    NSLog(@"Terminating command: %s thread_id %x stdin %d stdout %d stderr %d isPipeOut %d", commandName, current_thread, fileno(p->stdin), fileno(p->stdout), fileno(p->stderr), p->isPipeOut);
+    ios_log("Terminating command: %{public}.*s%s thread_id %p stdin %d stdout %d stderr %d isPipeOut %d", COMMAND_LOG_ARGS(commandName), current_thread, fileno(p->stdin), fileno(p->stdout), fileno(p->stderr), p->isPipeOut);
     // Can we close stdin too?
     bool mustCloseStdin = fileno(p->stdin) != fileno(stdin);
     if (strncmp(commandName, "python", 6) == 0) mustCloseStdin = false;
@@ -793,7 +825,7 @@ static void cleanup_function(void* parameters) {
     pthread_mutex_lock(&pid_mtx); // Someone else may have the lock, so we wait.
     pthread_mutex_unlock(&pid_mtx);
     if (mustCloseStderr && !callerOwnsStream(p->stderr)) {
-        NSLog(@"Closing stderr (mustCloseStderr): %d \n", fileno(p->stderr));
+        ios_log("Closing stderr (mustCloseStderr): %d \n", fileno(p->stderr));
         int res = fclose(p->stderr);
     }
     // In some cases, we find that stdout is equal to stdin after executing the command. We should not close stdin!
@@ -806,10 +838,10 @@ static void cleanup_function(void* parameters) {
     }
     if (mustCloseStdout && !callerOwnsStream(p->stdout)) {
         int fd = fileno(p->stdout);
-        NSLog(@"Closing stdout (mustCloseStdout): %d \n", fileno(p->stdout));
+        ios_log("Closing stdout (mustCloseStdout): %d \n", fileno(p->stdout));
         int res = fclose(p->stdout);
         // Add close(fd) as well?
-        NSLog(@"Result of closing stdout (mustCloseStdout): %d flag: %d\n", res, fcntl(fd, F_GETFD, 0));
+        ios_log("Result of closing stdout (mustCloseStdout): %d flag: %d\n", res, fcntl(fd, F_GETFD, 0));
     }
     if (!isSh) {
         mustCloseStdin &= p->isPipeIn;
@@ -824,7 +856,7 @@ static void cleanup_function(void* parameters) {
         }
     }
     if (mustCloseStdin && !callerOwnsStream(p->stdin)) {
-        NSLog(@"Closing stdin (mustCloseStdin): %d \n", fileno(p->stdin));
+        ios_log("Closing stdin (mustCloseStdin): %d \n", fileno(p->stdin));
         int res = fclose(p->stdin);
     }
     // Upstream commands may still need ios_fork/chdir while we wait.
@@ -838,7 +870,7 @@ static void cleanup_function(void* parameters) {
         && (! ((strcmp(commandName, "dash") == 0) && (p->argc >= 2) && (strcmp(p->argv_ref[1], "-c") == 0)))) { // not "dash -c something"
         if (currentSession->current_command_root_thread != 0) {
             if (currentSession->current_command_root_thread != current_thread) {
-                NSLog(@"Thread %x is waiting for root_thread of currentSession: %x \n", current_thread, currentSession->current_command_root_thread);
+                ios_log("Thread %p is waiting for root_thread of currentSession: %p \n", current_thread, currentSession->current_command_root_thread);
                 while ((currentSession->current_command_root_thread != 0) && (currentSession->current_command_root_thread != current_thread)) {
                     if (ownedCommandCancelled(p)) break;
                     fflush(currentSession->stdout);
@@ -852,9 +884,9 @@ static void cleanup_function(void* parameters) {
                     if (currentSession->current_command_root_thread != 0) pthread_cond_timedwait(&rootThreadCleared, &rootThreadMutex, &deadline);
                     pthread_mutex_unlock(&rootThreadMutex);
                 }
-                NSLog(@"Thread %x is done waiting for root_thread of currentSession: %x \n", current_thread, currentSession->current_command_root_thread);
+                ios_log("Thread %p is done waiting for root_thread of currentSession: %p \n", current_thread, currentSession->current_command_root_thread);
             } else {
-                NSLog(@"Terminating root_thread of currentSession %x \n", current_thread);
+                ios_log("Terminating root_thread of currentSession %p \n", current_thread);
                 clearRootThread(currentSession);
             }
         }
@@ -868,25 +900,25 @@ static void cleanup_function(void* parameters) {
     }
     // Same with multiple perl or TeX interpreters:
     else if (strncmp(commandName, "perl", 4) == 0) {
-        NSLog(@"Ending a Perl interpreter: %d", p->numInterpreter);
+        ios_log("Ending a Perl interpreter: %d", p->numInterpreter);
         PerlIsRunning[p->numInterpreter] = false;
     } else if ([TeXcommands containsObject: commandNameString]) {
-        NSLog(@"Ending a TeX command: %d", p->numInterpreter);
+        ios_log("Ending a TeX command: %d", p->numInterpreter);
         TeXIsRunning[p->numInterpreter] = false;
     } else if (strcmp(commandName, "dash") == 0) {
-        NSLog(@"Ending a dash command: %d", p->numInterpreter);
+        ios_log("Ending a dash command: %d", p->numInterpreter);
         dashIsRunning[p->numInterpreter] = false;
     } else if ((strcmp(commandName, "ssh") == 0)) {
-        NSLog(@"Ending a ssh command: %d", p->numInterpreter);
+        ios_log("Ending a ssh command: %d", p->numInterpreter);
         sshIsRunning[p->numInterpreter] = false;
     } else if (strcmp(commandName, "curl") == 0) {
-        NSLog(@"Ending a curl command.");
+        ios_log("Ending a curl command.");
         curlIsRunning = false;
     } else if ((strcmp(commandName, "scp") == 0) || (strcmp(commandName, "sftp") == 0)) {
-        NSLog(@"Ending a scp/sftp command.");
+        ios_log("Ending a scp/sftp command.");
         scpIsRunning = false;
     } else if ((strcmp(commandName, "rsync") == 0) || (strcmp(commandName, "openrsync") == 0)) {
-        NSLog(@"Ending a rsync command.");
+        ios_log("Ending a rsync command.");
         rsyncIsRunning[p->numInterpreter] = false;
     }
     if (currentSession->numCommand > 0)
@@ -956,10 +988,10 @@ static void cleanup_function(void* parameters) {
     for (int number = 1; number < NSIG; number++) free(p->savedSignalImagePaths[number]);
     // Keep parameters alive while the cancellation list still references them.
     if (isLastThread) {
-        NSLog(@"Terminating lastthread of currentSession %x lastThreadId %x pid: %d\n", current_thread, currentSession->lastThreadId, ios_currentPid());
+        ios_log("Terminating lastthread of currentSession %p lastThreadId %p pid: %d\n", current_thread, currentSession->lastThreadId, ios_currentPid());
         currentSession->lastThreadId = 0;
     } else {
-        NSLog(@"Current thread %x lastthread %x pid: %d\n", pthread_self(), currentSession->lastThreadId, ios_currentPid());
+        ios_log("Current thread %p lastthread %p pid: %d\n", pthread_self(), currentSession->lastThreadId, ios_currentPid());
     }
     if (p->commandStarted && backgroundCommand) {
         // If it's a background command, call ios_releaseBackgroundThread:
@@ -979,17 +1011,62 @@ static void cleanup_function(void* parameters) {
         atomic_compare_exchange_strong(&currentSession->mainThreadId, &expectedMain, (pthread_t)0);
     }
     ios_cleanupEnd();
-    NSLog(@"returning from cleanup_function, session: %s\n", (char*)currentSession->context);
+    ios_log("returning from cleanup_function, session: %{public}s\n", (char*)currentSession->context);
     leaveOwnedCommand(p);
     free(parameters); // Allocated in ios_system
 }
 
 // Avoir calling crash_handler several times:
 static __thread bool crash_handler_called = false;
+// Set on threads started by run_function; threads a command creates itself stay false.
+static __thread bool crash_command_thread = false;
+// a-Shell shell workers run one shell per extension process (ASHELL_WORKER_PID). Every command
+// thread stores the same value, so it is atomic.
+static atomic_bool crash_in_worker = false;
+// A worker reports a broken pipe once per thread; it does not count as the command's first fault.
+static __thread bool crash_pipe_reported = false;
+// The handler runs with its signal blocked. A fault while it is blocked is never delivered and
+// the thread hangs, so unblock it before anything that can fault again.
+static void crash_unblock(int sig) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, sig);
+    pthread_sigmask(SIG_UNBLOCK, &mask, NULL);
+}
 void crash_handler(int sig) {
+    bool worker = crash_in_worker;
+    if (worker && sig == SIGPIPE) {
+        if (thread_stderr == NULL) thread_stderr = stderr;
+        if (!crash_pipe_reported) fputs("pipe error\n", thread_stderr);
+        crash_pipe_reported = true;
+        return;
+    }
+    if (worker && (!crash_command_thread || crash_handler_called)) {
+        // Only a command thread can end on its own. Ending any other thread, or faulting again
+        // while ending, leaves the shell waiting forever. A worker can die without the app:
+        // crash it, so the host sees the loss. The raised signal stays pending until this
+        // handler returns, so the crash report shows the faulting frame, not this handler.
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
     if (thread_stderr == NULL) thread_stderr = stderr;
     if (!crash_handler_called) {
         crash_handler_called = true;
+        if (worker) {
+            // From here on a second fault crashes the worker (see above).
+            crash_unblock(sig);
+            // Ending the command flushes its streams; one it left NULL would fault again there.
+            if (thread_stdin == NULL) thread_stdin = stdin;
+            if (thread_stdout == NULL) thread_stdout = stdout;
+            // A fault inside stdio leaves the stream locked by this thread, and the shell writing
+            // to the same stream would block forever. Release them before writing the message.
+            // FILE locks are recursive: unlocks by a thread that does not own the lock, or beyond
+            // its depth, are ignored.
+            FILE *streams[] = {thread_stdin, thread_stdout, thread_stderr};
+            for (int i = 0; i < 3; i++)
+                for (int depth = 0; depth < 16; depth++) funlockfile(streams[i]);
+        }
         if (sig == SIGSEGV) {
             fputs("segmentation fault\n", thread_stderr);
         } else if (sig == SIGBUS) {
@@ -998,7 +1075,8 @@ void crash_handler(int sig) {
             fputs("pipe error\n", thread_stderr);
             return;
         }
-        ios_exit(1);
+        // In a worker the shell reports a fatal signal like a killed process.
+        ios_exit(worker ? 128 + sig : 1);
     }
 }
 
@@ -1257,25 +1335,35 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
             }
         }
         char **environment = environmentVariables(p->pid >= 0 ? p->pid : ios_currentPid());
-        char **hostEnvironment = NULL;
-        if (host) {
-            size_t count = 0, copied = 0;
-            while (environment && environment[count]) count++;
-            hostEnvironment = calloc(count + 2, sizeof(char *));
-            if (!hostEnvironment) {
+        // options.tty covers all three streams. When only the output of a host command is redirected
+        // ("glow file.md | less -r"), stdin is still the terminal: say so. With a non-terminal stdin, that
+        // pipeline did not return after q. Never pass on an inherited value.
+        bool stdinTerminal = host && !options.tty && p->stdin && !p->asyncSpawn && ios_isatty(STDIN_FILENO);
+        bool inheritedStdinTerminal = false;
+        size_t count = 0;
+        while (environment && environment[count])
+            if (!strncmp(environment[count++], "ASHELL_IOS_STDIN_TTY=", sizeof("ASHELL_IOS_STDIN_TTY=") - 1))
+                inheritedStdinTerminal = true;
+        char **spawnEnvironment = NULL;
+        if (host || inheritedStdinTerminal) {
+            size_t copied = 0;
+            spawnEnvironment = calloc(count + 3, sizeof(char *));
+            if (!spawnEnvironment) {
                 pthread_setcancelstate(cancellationState, NULL);
                 errno = ENOMEM;
                 return false;
             }
             for (size_t i = 0; i < count; i++)
-                if (strncmp(environment[i], "ASHELL_IOS_SOCKET_INPUT=", sizeof("ASHELL_IOS_SOCKET_INPUT=") - 1))
-                    hostEnvironment[copied++] = environment[i];
-            hostEnvironment[copied] = "ASHELL_IOS_SOCKET_INPUT=1";
-            environment = hostEnvironment;
+                if ((!host || strncmp(environment[i], "ASHELL_IOS_SOCKET_INPUT=", sizeof("ASHELL_IOS_SOCKET_INPUT=") - 1)) &&
+                    strncmp(environment[i], "ASHELL_IOS_STDIN_TTY=", sizeof("ASHELL_IOS_STDIN_TTY=") - 1))
+                    spawnEnvironment[copied++] = environment[i];
+            if (host) spawnEnvironment[copied++] = "ASHELL_IOS_SOCKET_INPUT=1";
+            if (stdinTerminal) spawnEnvironment[copied++] = "ASHELL_IOS_STDIN_TTY=1";
+            environment = spawnEnvironment;
         }
         int spawned = spawn_ex ? spawn_ex(line.UTF8String, cwd, 80, 24, (const char *const *)environment, &options, &fd, &job)
                                : spawn(line.UTF8String, cwd, 80, 24, (const char *const *)environment, &fd, &job);
-        free(hostEnvironment);
+        free(spawnEnvironment);
         if (spawned != 0) {
             errno = spawned;
             pthread_setcancelstate(cancellationState, NULL);
@@ -1412,7 +1500,7 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
         fflush(p->stderr);
         *status = 125;
     }
-    NSLog(@"Worker pump completed: pid=%d input=%zu output=%zu status=%d", p->pid, inputBytes, outputBytes, *status);
+    ios_log("Worker pump completed: pid=%d input=%zu output=%zu status=%d", p->pid, inputBytes, outputBytes, *status);
     return true;
 }
 
@@ -1626,13 +1714,13 @@ static void* run_function(void* parameters) {
     p->commandStarted = true;
     commandPid = p->pid;
     currentOwnedStreams = p->ownedStreams;
-    NSLog(@"Storing thread_id: %x pid: %d isPipeOut: %x isPipeErr: %x stdin %d stdout %d stderr %d command= %s\n", pthread_self(), ios_currentPid(), p->isPipeOut, p->isPipeErr,
+    ios_log("Storing thread_id: %p pid: %d isPipeOut: %x isPipeErr: %x stdin %d stdout %d stderr %d command= %{public}.*s%s\n", pthread_self(), ios_currentPid(), p->isPipeOut, p->isPipeErr,
           (p->stdin == nil) ? -1 : fileno(p->stdin),
           (p->stdout == nil) ? -1 : fileno(p->stdout),
-          (p->stderr == nil) ? -1 : fileno(p->stderr), p->argv[0]);
+          (p->stderr == nil) ? -1 : fileno(p->stderr), COMMAND_LOG_ARGS(p->argv[0]));
     ios_storeThreadId(pthread_self());
     if (p->storeRootThread && (p->session != NULL)) {
-        NSLog(@"Storing thread_id: %x as root_thread\n", pthread_self());
+        ios_log("Storing thread_id: %p as root_thread\n", pthread_self());
         p->session->current_command_root_thread = pthread_self();
     }
     if (p->storeMainThread && (p->session != NULL)) {
@@ -1653,6 +1741,8 @@ static void* run_function(void* parameters) {
         if (currentSession != nil) currentSession->activePager = TRUE;
     }
 
+    crash_command_thread = true;
+    crash_in_worker = getenv("ASHELL_WORKER_PID") != NULL;
     signal(SIGSEGV, crash_handler);
     signal(SIGBUS, crash_handler);
     signal(SIGPIPE, crash_handler);
@@ -1720,10 +1810,11 @@ static void* run_function(void* parameters) {
     @catch (NSException *exception)
     {
       // Print exception information.
-      NSLog( @"NSException caught" );
-      NSLog( @"Name: %@", exception.name);
-      NSLog( @"Reason: %@", exception.reason );
+      ios_log("NSException caught" );
+      ios_log("Name: %{public}@", exception.name);
+      ios_log("Reason: %@", exception.reason );
         fprintf(thread_stderr, "Command %s was interrupted because it triggered a system exception: %s: %s\n", p->argv[0], exception.name.UTF8String, exception.reason.UTF8String);
+        fflush(thread_stderr);
       return NULL;
     }
     @finally
@@ -1737,10 +1828,35 @@ static void* run_function(void* parameters) {
 static NSString* miniRoot = nil; // limit operations to below a certain directory (~, usually).
 static NSArray<NSString*> *allowedPaths = nil;
 static NSDictionary *commandList = nil;
-NSArray *backgroundCommandList = nil;
+
 // do recompute directoriesInPath only if $PATH has changed
 static NSString* fullCommandPath = @"";
 static NSArray *directoriesInPath;
+
+// For COMMAND_LOG_ARGS: length of the command's first word with the blanks before it,
+// or 0 unless that word, without a leading backslash, is a known command or names a file
+// in a $PATH directory, as wasm commands in ~/Documents/bin do.
+static int commandLogLength(const char* command) {
+    int start = 0;
+    if (command == NULL) return 0;
+    while ((command[start] == ' ') || (command[start] == '\t')) start++;
+    int length = start + (int)strcspn(command + start, " \t\r\n;|&<>()`'\"");
+    const char* name = command + start;
+    if (name[0] == '\\') name++;
+    NSString* commandName = [[NSString alloc] initWithBytes:name length:command + length - name encoding:NSUTF8StringEncoding];
+    if ((commandName.length == 0) || [commandName containsString:@"/"]) return 0;
+    if (commandList[commandName] != nil) return length;
+    for (NSString* path in directoriesInPath) {
+        NSString* file = [path stringByAppendingPathComponent:commandName];
+        for (NSString* suffix in @[@"", @".wasm", @".wasm3"]) {
+            BOOL isDir = NO;
+            if ([NSFileManager.defaultManager fileExistsAtPath:[file stringByAppendingString:suffix] isDirectory:&isDir] && !isDir) return length;
+        }
+    }
+    return 0;
+}
+
+NSArray *backgroundCommandList = nil;
 
 void initializeEnvironment(void) {
     // setup a few useful environment variables
@@ -2038,22 +2154,22 @@ static void initializeCommandList(void)
     NSString* applicationDirectory = [[NSBundle mainBundle] resourcePath];
     NSString* commandDictionary = [applicationDirectory stringByAppendingPathComponent:@"commandDictionary.plist"];
     NSURL *locationURL = [NSURL fileURLWithPath:commandDictionary isDirectory:NO];
-    if ([locationURL checkResourceIsReachableAndReturnError:&error] == NO) { NSLog(@"%@", [error localizedDescription]); return; }
+    if ([locationURL checkResourceIsReachableAndReturnError:&error] == NO) { ios_log("%{public}@", [error localizedDescription]); return; }
     NSData* loadedFromFile = [NSData dataWithContentsOfFile:commandDictionary  options:0 error:&error];
-    if (!loadedFromFile) { NSLog(@"%@", [error localizedDescription]); return; }
+    if (!loadedFromFile) { ios_log("%{public}@", [error localizedDescription]); return; }
     commandList = [NSPropertyListSerialization propertyListWithData:loadedFromFile options:NSPropertyListImmutable format:NULL error:&error];
-    if (!commandList) { NSLog(@"%@", [error localizedDescription]); return; }
+    if (!commandList) { ios_log("%{public}@", [error localizedDescription]); return; }
     // replaces the following command, marked as deprecated in the doc:
     // commandList = [NSDictionary dictionaryWithContentsOfFile:commandDictionary];
     if (sideLoading) {
         // more commands, for sideloaders (commands that won't pass AppStore rules, or with licensing issues):
         NSString* extraCommandsDictionary = [applicationDirectory stringByAppendingPathComponent:@"extraCommandsDictionary.plist"];
         locationURL = [NSURL fileURLWithPath:extraCommandsDictionary isDirectory:NO];
-        if ([locationURL checkResourceIsReachableAndReturnError:&error] == NO) { NSLog(@"%@", [error localizedDescription]); return; }
+        if ([locationURL checkResourceIsReachableAndReturnError:&error] == NO) { ios_log("%{public}@", [error localizedDescription]); return; }
         NSData* extraLoadedFromFile = [NSData dataWithContentsOfFile:extraCommandsDictionary  options:0 error:&error];
-        if (!extraLoadedFromFile) { NSLog(@"%@", [error localizedDescription]); return; }
+        if (!extraLoadedFromFile) { ios_log("%{public}@", [error localizedDescription]); return; }
         NSDictionary* extraCommandList = [NSPropertyListSerialization propertyListWithData:extraLoadedFromFile options:NSPropertyListImmutable format:NULL error:&error];
-        if (!extraCommandList) { NSLog(@"%@", [error localizedDescription]); return; }
+        if (!extraCommandList) { ios_log("%{public}@", [error localizedDescription]); return; }
         // merge the two dictionaries:
         NSMutableDictionary *mutableDict = [commandList mutableCopy];
         [mutableDict addEntriesFromDictionary:extraCommandList];
@@ -2142,16 +2258,19 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
   // Check for permission and existence:
   if (![fileManager fileExistsAtPath:newDir isDirectory:&isDir]) {
     fprintf(thread_stderr, "cd: %s: no such file or directory\n", [newDir UTF8String]);
+    fflush(thread_stderr);
     return;
   }
   if (!isDir) {
     fprintf(thread_stderr, "cd: %s: not a directory\n", [newDir UTF8String]);
+    fflush(thread_stderr);
     return;
   }
 
   if (![fileManager isReadableFileAtPath:newDir] ||
       ![fileManager changeCurrentDirectoryPath:newDir]) {
     fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
+    fflush(thread_stderr);
     return;
   }
 
@@ -2167,6 +2286,7 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
   }
   
   fprintf(thread_stderr, "cd: %s: permission denied\n", [newDir UTF8String]);
+  fflush(thread_stderr);
   // If the user tried to go above the miniRoot, set it to miniRoot
   if ([miniRoot hasPrefix:resultDir]) {
     [fileManager changeCurrentDirectoryPath:miniRoot];
@@ -2292,7 +2412,7 @@ int chdir_nolock(const char* path) {
         if (currentSession != NULL) {
             strcpy(currentSession->currentDir, [resultDir UTF8String]);
         }
-        NSLog(@"allowed directory change, returning\n");
+        ios_log("allowed directory change, returning\n");
         errno = 0;
         return 0;
     }
@@ -2383,14 +2503,16 @@ int too_many_scripts(int argc, char** argv) {
         return 0; // show the warning only once for PythonNum commands stored:
     }
     fprintf(thread_stderr, "Too many instances of this command are already running. Please quit some of them or wait for them to end.\n");
-    NSLog(@"%s: command not found\n", argv[0]);
+    ios_log("%{public}.*s%s: command not found\n", COMMAND_LOG_ARGS(argv[0]));
+    fflush(thread_stderr);
     return currentSession->global_errno;
 }
 
 int command_not_found(int argc, char** argv) {
     // Call an actual command in order to go through run_function / cleanup_function
     fprintf(thread_stderr, "%s: command not found\n", argv[0]);
-    NSLog(@"%s: command not found\n", argv[0]);
+    fflush(thread_stderr);
+    ios_log("%{public}.*s%s: command not found\n", COMMAND_LOG_ARGS(argv[0]));
     currentSession->global_errno = 127;
     return 127;
     // TODO: this should also raise an exception, for python scripts
@@ -2487,7 +2609,7 @@ static __thread FILE* child_stdout = NULL;
 static __thread FILE* child_stderr = NULL;
 
 FILE* ios_popen(const char* inputCmd, const char* type) {
-    NSLog(@"ios_popen: %s mode %s", inputCmd, type);
+    ios_log("ios_popen: %{public}.*s%s mode %{public}s", COMMAND_LOG_ARGS(inputCmd), type);
     // Save existing streams:
     int fd[2] = {0};
     const char* command = inputCmd;
@@ -2630,7 +2752,7 @@ static char* concatenateArgv(char* const argv[]) {
                 continue;
             }
             if (strstrquoted(argv[argc], " "))
-                NSLog(@"Argument contains spaces, double quotes, single quotes and recordSeparator");
+                ios_log("Argument contains spaces, double quotes, single quotes and recordSeparator");
         }
         strcat(cmd, " ");
         strcat(cmd, argv[argc]);
@@ -2653,6 +2775,7 @@ int pbpaste(int argc, char** argv) {
         }
     } else {
         fprintf(thread_stderr, "Usage: pbpaste\nPastes the content of the copy buffer (strings or urls).");
+        fflush(thread_stderr);
     }
     return 1;
 }
@@ -2680,6 +2803,7 @@ int pbcopy(int argc, char** argv) {
     } else {
         if ((argv[1][0] == '-') && ((strcmp(argv[1], "-h") == 0) || (strcmp(argv[1], "--help") == 0))) {
             fprintf(thread_stderr, "Usage: pbcopy arguments\ncommand > pbcopy\nCopies either its arguments or input to the copy buffer.");
+            fflush(thread_stderr);
             return 0;
         }
         // threre are arguments, concatenate and paste:
@@ -2729,6 +2853,7 @@ int alias_main(int argc, char** argv) {
             fprintf(thread_stderr, "alias: unrecognized option %s\n", argv[1]);
         }
         fprintf(thread_stderr, "%s\n", usage.UTF8String);
+        fflush(thread_stderr);
         return 0;
     }
     char* equalSign = strchr(argv[1], '=');
@@ -2736,7 +2861,7 @@ int alias_main(int argc, char** argv) {
     if ((equalSign == NULL) && (argc == 2)) {
         // single command, show alias:
         command =  [NSString stringWithCString:argv[1] encoding:NSUTF8StringEncoding];
-        NSLog(@"Extracting alias for command %s = %@.", argv[1], command);
+        ios_log("Extracting alias for command %s = %@.", argv[1], command);
         NSArray<NSString*>* aliasArray = aliasDictionary[command];
         if (aliasArray == nil) { return 0; }
         fprintf(thread_stdout, "%s", aliasArray[0].UTF8String);
@@ -2807,6 +2932,7 @@ int alias_main(int argc, char** argv) {
     NSString* position = @"";
     if (([commandArray containsObject:@"!^"]) && ([commandArray containsObject:@"!*"])) {
         fprintf(thread_stderr, "alias: can't pecify both !^ and !*, sorry.\n", argv[1]);
+        fflush(thread_stderr);
         return 1;
     } else if ([commandArray containsObject:@"!^"]) {
         position = @"afterFirst";
@@ -2878,6 +3004,7 @@ int unalias_main(int argc, char** argv) {
     }
     if ((argc == 1) || ((argv[1][0] == '-') && (strncmp(argv[1], "-a", 2) != 0))) {
         fprintf(thread_stderr, "%s\n", usage.UTF8String);
+        fflush(thread_stderr);
         return 0;
     }
     if (strncmp(argv[1], "-a", 2) == 0) {
@@ -2911,7 +3038,7 @@ static int splitCommandAndExecute(char* command) {
                 return 1;
             }
             returnValue = ios_system(command);
-            NSLog(@"Started command, stored last_thread= %x pid: %d", currentSession->lastThreadId, pid);
+            ios_log("Started command, stored last_thread= %p pid: %d", currentSession->lastThreadId, pid);
             ios_waitpid(pid);
             break;
         }
@@ -2934,7 +3061,7 @@ static int splitCommandAndExecute(char* command) {
             return 1;
         }
         returnValue = ios_system(command);
-        NSLog(@"Started command (2), stored last_thread= %x", currentSession->lastThreadId);
+        ios_log("Started command (2), stored last_thread= %p", currentSession->lastThreadId);
         ios_waitpid(pid);
         if (andNextCommand && (returnValue != 0)) {
             // && + the command returned error, we return:
@@ -2965,6 +3092,7 @@ int sh_main(int argc, char** argv) {
         fprintf(thread_stderr, "Usage: sh [-flags] [VAR=value] command: executes command (all flags are ignored, environment variable VAR is set to value).\n");
         fprintf(thread_stderr, "       sh [-flags] command1 && command2 [&& command3 && ...]: executes the commands, in order, until one returns error.\n");
         fprintf(thread_stderr, "       sh [-flags] command1 || command2 [|| command3 || ...]: executes the commands, in order, until one returns OK.\n");
+        fflush(thread_stderr);
         argv[0][0] = 'h'; // prevent termination in cleanup_function
         return 0;
     }
@@ -2993,7 +3121,7 @@ int sh_main(int argc, char** argv) {
     if ((fileno(currentSession->stdout) == fileno(thread_stdout)) ||
         (fileno(currentSession->stderr) == fileno(thread_stderr)) ||
         (fileno(currentSession->stdout) == fileno(thread_stderr))) {
-        NSLog(@"prevent termination in cleanup_function");
+        ios_log("prevent termination in cleanup_function");
         argv[0][0] = 'h'; // prevent termination in cleanup_function
     }
     // If there is a single command (no && or ||), no need to create a new session.
@@ -3023,18 +3151,19 @@ int sh_main(int argc, char** argv) {
         if (runningShellSession != NULL) {
             if ((runningShellSession->lastThreadId != 0) && (runningShellSession->lastThreadId != pthread_self())) {
                 fprintf(thread_stderr, "Sorry, you cannot run sh while another sh command is running\n");
-                NSLog(@"There is another sh session running: last_thread= %x", runningShellSession->lastThreadId);
+                fflush(thread_stderr);
+                ios_log("There is another sh session running: last_thread= %p", runningShellSession->lastThreadId);
                 argv[0][0] = 'h'; // prevent termination in cleanup_function
                 return 1;
             } else {
-                NSLog(@"There is another sh session running: last_thread= %x us= %x. Continuing.", runningShellSession->lastThreadId, pthread_self());
+                ios_log("There is another sh session running: last_thread= %p us= %p. Continuing.", runningShellSession->lastThreadId, pthread_self());
             }
         }
     }
     // NSFileManager *fileManager = [[NSFileManager alloc] init];
-    NSLog(@"parentSession = %x currentSession = %x currentDir = %s\n", parentSession, currentSession, [NSFileManager.defaultManager currentDirectoryPath].UTF8String);
+    ios_log("parentSession = %p currentSession = %p currentDir = %{public}s\n", parentSession, currentSession, [NSFileManager.defaultManager currentDirectoryPath].UTF8String);
     if (currentSession->context == sh_session) {
-        NSLog(@"We cannot have a sh command starting a sh command");
+        ios_log("We cannot have a sh command starting a sh command");
         return 1; // We cannot have a sh command starting a sh command.
     }
     if (parentSession == NULL) {
@@ -3165,7 +3294,7 @@ pthread_t ios_getLastThreadId(void) {
 
 int ios_dup2(int fd1, int fd2)
 {
-    NSLog(@"ios_dup2: %d %d", fd1, fd2);
+    ios_log("ios_dup2: %d %d", fd1, fd2);
     // iOS specifics: trying to access stdin/stdout/stderr?
     if (fd1 < 3) {
         // specific cases like dup2(STDOUT_FILENO, STDERR_FILENO)
@@ -3513,7 +3642,7 @@ void ios_stopInteractive(void) {
     if (function != NULL) {
         function();
     } else {
-        NSLog(@"Could not find function stopInteractive");
+        ios_log("Could not find function stopInteractive");
     }
 }
 
@@ -3530,7 +3659,7 @@ int ios_storeInteractive(void) {
     if (function != NULL) {
         return function();
     } else {
-        NSLog(@"Could not find function storeInteractive");
+        ios_log("Could not find function storeInteractive");
         return 0;
     }
 }
@@ -3547,7 +3676,7 @@ void ios_startInteractive(void) {
     if (function != NULL) {
         function();
     } else {
-        NSLog(@"Could not find function startInteractive.");
+        ios_log("Could not find function startInteractive.");
     }
 }
 
@@ -3599,7 +3728,7 @@ void replaceCommand(NSString* commandName, NSString* functionName, bool allOccur
         function = dlsym(RTLD_DEFAULT, functionName.UTF8String);
     }
     if (!function) {
-        NSLog(@"replaceCommand: %@ (%s) does not exist", functionName, functionName.UTF8String);
+        ios_log("replaceCommand: %{public}@ (%{public}s) does not exist", functionName, functionName.UTF8String);
         return; // if not, we don't replace.
     }
     if (commandList == nil) initializeCommandList();
@@ -3858,6 +3987,20 @@ static bool isBackgroundCommand(char* command) {
     return false;
 }
 
+// Detection needs only the "#!" line or the "\0asm" WebAssembly signature. Reading whole files made a 46 MB
+// WebAssembly command exceed the 35 MB memory limit of the a-Shell shell worker that resolved it.
+static NSData* commandFileStart(NSString* path) {
+    FILE* file = fopen(path.fileSystemRepresentation, "r");
+    if (file == NULL) return nil;
+    char buffer[4096];
+    size_t length = fread(buffer, 1, sizeof(buffer), file);
+    fclose(file);
+    // Stop at the end of the first line so a cut multibyte character cannot fail the string conversion.
+    char* newline = memchr(buffer, '\n', length);
+    if (newline != NULL) length = newline - buffer;
+    return [NSData dataWithBytes:buffer length:length];
+}
+
 NSString* beforeScriptCommandName(NSString* scriptName) {
     // scans the PATH for a binary that has the name script and non-null size,
     // checks whether it has wasm signature, if so insert "wasm" before script name.
@@ -3895,7 +4038,7 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
         // At this point the file exists, is a file.
         if (!isRealCommand(locationName.UTF8String)) // if it's one of our fake commands, search is over.
             return NULL;
-        NSData *data = [NSData dataWithContentsOfFile:locationName]; // You have the data. Conversion to String probably failed.
+        NSData *data = commandFileStart(locationName);
         NSString *fileContent = [[NSString alloc]initWithData:data encoding:NSUTF8StringEncoding];
         if ((fileContent == nil) && (data.length > 0)) {
             // Conversion to string failed with UTF8. Try with Ascii as a backup:
@@ -3903,10 +4046,9 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
         }
         NSString* signature;
         // Detect WebAssembly file signature: '\0asm' (begins with 0, so not a string)
-        if ((data.length >0) && (((char*)data.bytes)[0] == 0)) {
-            // fileContent = [[NSString alloc]initWithData:data encoding:NSASCIIStringEncoding];
-            NSRange signatureRange = NSMakeRange(1, 3);
-            signature = [fileContent substringWithRange:signatureRange];
+        // Compare bytes: four bytes can decode to fewer than four characters.
+        if ((data.length >= 4) && (memcmp(data.bytes, "\0asm", 4) == 0)) {
+            signature = @"asm";
         }
         if ([signature isEqualToString:@"asm"]) {
             return [@"wasm " stringByAppendingString:locationName];
@@ -3918,7 +4060,7 @@ NSString* beforeScriptCommandName(NSString* scriptName) {
 
 
 int ios_system(const char* inputCmd) {
-    NSLog(@"command = %s pid= %d\n", inputCmd, ios_currentPid());
+    ios_log("command = %{public}.*s%s pid= %d\n", COMMAND_LOG_ARGS(inputCmd), ios_currentPid());
 
     char* command;
     // The names of the files for stdin, stdout, stderr
@@ -3941,7 +4083,7 @@ int ios_system(const char* inputCmd) {
         initSessionParameters(currentSession);
     }
     currentSession->global_errno = 0;
-    NSLog(@"Starting command: %s currentSession->isMainThread: %d", inputCmd, currentSession->isMainThread);
+    ios_log("Starting command: %{public}.*s%s currentSession->isMainThread: %d", COMMAND_LOG_ARGS(inputCmd), currentSession->isMainThread);
     // Don't start if the command is NULL:
     if (inputCmd == NULL) {
         ios_storePidStatus(ios_currentPid(), currentSession->global_errno);
@@ -4015,7 +4157,7 @@ int ios_system(const char* inputCmd) {
         NSString* commandAsString = [NSString stringWithCString:commandForParsing encoding:NSUTF8StringEncoding];
         NSArray<NSString*>* aliasedCommand = aliasDictionary[commandAsString];
         if (aliasedCommand != nil) {
-            NSLog(@"%s %s %s", aliasedCommand[0].UTF8String, aliasedCommand[1].UTF8String, aliasedCommand[2].UTF8String);
+            ios_log("%s %s %s", aliasedCommand[0].UTF8String, aliasedCommand[1].UTF8String, aliasedCommand[2].UTF8String);
             char* newCommand = NULL;
             if (aliasedCommand[2].length == 0) {
                 // all the alias, then all the arguments:
@@ -4087,7 +4229,7 @@ int ios_system(const char* inputCmd) {
     outputFileMarker = inputFileMarker;
     functionParameters *params = (functionParameters*) calloc(1, sizeof(functionParameters));
     if (params == NULL) {
-        NSLog(@"Unable to allocate params in ios_system");
+        ios_log("Unable to allocate params in ios_system");
         return -1;
     }
     // If child_streams have been defined (in dup2 or popen), the new thread takes them.
@@ -4095,11 +4237,12 @@ int ios_system(const char* inputCmd) {
     params->stdout = child_stdout;
     params->stderr = child_stderr;
     params->session = currentSession;
-    NSLog(@"After params creation, stdout %x stderr %x \n", params->stdout,  params->stderr);
+    ios_log("After params creation, stdout %p stderr %p \n", params->stdout,  params->stderr);
     params->backgroundCommand = isBackgroundCommand(command);
     params->numInterpreter = 0;
     params->webAssemblyOrder = 0;
     params->storeMainThread = false;
+    params->workerEligible = true;
 
     params->context = thread_context;
   
@@ -4148,7 +4291,7 @@ int ios_system(const char* inputCmd) {
             pipeMarker[0] = 0x0;
             sharedErrorOutput = true;
             if (params->stdout == NULL) { // pipe open failed, return before we start a command
-                NSLog(@"Failed launching pipe for %s\n", pipeMarker+2);
+                ios_log("Failed launching pipe for %{public}.*s%s\n", COMMAND_LOG_ARGS(pipeMarker+2));
                 ios_storePidStatus(ios_currentPid(), currentSession->global_errno);
                 ios_storeThreadId(0);
                 free(params);
@@ -4167,7 +4310,7 @@ int ios_system(const char* inputCmd) {
                 currentSession->isMainThread = pushMainThread;
                 pipeMarker[0] = 0x0;
                 if (params->stdout == NULL) { // pipe open failed, return before we start a command
-                    NSLog(@"Failed launching pipe for %s\n", pipeMarker+1);
+                    ios_log("Failed launching pipe for %{public}.*s%s\n", COMMAND_LOG_ARGS(pipeMarker+1));
                     ios_storePidStatus(ios_currentPid(), currentSession->global_errno);
                     ios_storeThreadId(0);
                     free(params);
@@ -4286,7 +4429,7 @@ int ios_system(const char* inputCmd) {
             } else {
                 newStream = fopen(ios_expandFilename(outputFileName), "w");
             }
-            NSLog(@"Opened %s as output file: %x", outputFileName, newStream);
+            ios_log("Opened %{public}s as output file: %p", outputFileName, newStream);
             if (newStream) {
                 if (params->stdout != NULL) {
                     if (fileno(params->stdout) != fileno(currentSession->stdout)) fclose(params->stdout);
@@ -4316,7 +4459,7 @@ int ios_system(const char* inputCmd) {
     if (params->stdin == NULL) params->stdin = thread_stdin;
     if (params->stdout == NULL) params->stdout = thread_stdout;
     if (params->stderr == NULL) params->stderr = thread_stderr;
-    NSLog(@"After files parsing, stdout %x stderr %x \n", params->stdout,  params->stderr);
+    ios_log("After files parsing, stdout %p stderr %p \n", params->stdout,  params->stderr);
     int argc = 0;
     size_t numSpaces = 0;
     // the number of arguments is *at most* the number of spaces plus one
@@ -4539,7 +4682,7 @@ int ios_system(const char* inputCmd) {
                     } else {
                         if (isRealCommand(locationName.UTF8String)) {
                             cmdIsReal = true;
-                            NSData *data = [NSData dataWithContentsOfFile:locationName]; // You have the data. Conversion to String probably failed.
+                            NSData *data = commandFileStart(locationName);
                             NSString *fileContent = [[NSString alloc]initWithData:data encoding:NSUTF8StringEncoding];
                             if ((fileContent == nil) && (data.length > 0)) {
                                 // Conversion to string failed with UTF8. Try with Ascii as a backup:
@@ -4609,10 +4752,9 @@ int ios_system(const char* inputCmd) {
                                 }
                             } else {
                                 // Detect WebAssembly file signature: '\0asm' (begins with 0, so not a string)
-                                if ((data.length >0) && (((char*)data.bytes)[0] == 0)) {
-                                    // fileContent = [[NSString alloc]initWithData:data encoding:NSASCIIStringEncoding];
-                                    NSRange signatureRange = NSMakeRange(1, 3);
-                                    firstLine = [fileContent substringWithRange:signatureRange];
+                                // Compare bytes: four bytes can decode to fewer than four characters.
+                                if ((data.length >= 4) && (memcmp(data.bytes, "\0asm", 4) == 0)) {
+                                    firstLine = @"asm";
                                 }
                                 if ([firstLine isEqualToString:@"asm"]) {
                                     // WebAssembly file, identified by signature:
@@ -4645,7 +4787,7 @@ int ios_system(const char* inputCmd) {
                 strcpy(argv[0], newName);
             }
         }
-        NSLog(@"After command parsing, stdout %x stderr %x \n", params->stdout,  params->stderr);
+        ios_log("After command parsing, stdout %p stderr %p \n", params->stdout,  params->stderr);
         // This line causes an error, and the previous one is not executed. Recompile.
         // NSLog(@"After command parsing, stdout %d stderr %d \n", fileno(params->stdout),  fileno(params->stderr));
         // fprintf(thread_stderr, "Command after parsing: ");
@@ -4716,7 +4858,7 @@ int ios_system(const char* inputCmd) {
                         if (showPythonInterpreterAlert) {
                             // Only show this alert once per session:
                             display_alert(@"Too many Python scripts", @"There are too many Python interpreters running at the same time. Try closing some of them.");
-                            NSLog(@"%@", @"Too many python scripts running simultaneously. Try closing some notebooks.\n");
+                            ios_log("%{public}@", @"Too many python scripts running simultaneously. Try closing some notebooks.\n");
                             showPythonInterpreterAlert = false;
                             currentSession->global_errno = ENOENT;
                         }
@@ -4745,9 +4887,9 @@ int ios_system(const char* inputCmd) {
                         argv[0][6] = suffix[0];
                         argv[0][7] = 0;
                         commandName = [@"python" stringByAppendingString: [NSString stringWithCString: suffix encoding:NSUTF8StringEncoding]];
-                        NSLog(@"Python new commandName: %s", commandName.UTF8String);
+                        ios_log("Python new commandName: %{public}s", commandName.UTF8String);
                         libraryName = [[commandName stringByAppendingString: @".framework/"] stringByAppendingString: commandName];
-                        NSLog(@"Python new libraryName: %s", libraryName.UTF8String);
+                        ios_log("Python new libraryName: %{public}s", libraryName.UTF8String);
                     }
                 }
             } else if ([commandName hasPrefix: @"perl"]) {
@@ -4764,7 +4906,7 @@ int ios_system(const char* inputCmd) {
                     }
                     if (numInterpreter >= numPerlInterpreters) {
                         display_alert(@"Too many Perl scripts", @"There are too many Perl interpreters running at the same time. Try closing some of them.");
-                        NSLog(@"%@", @"Too many perl scripts running simultaneously.\n");
+                        ios_log("%{public}@", @"Too many perl scripts running simultaneously.\n");
                         function = &too_many_scripts;
                         functionName = @"notAValidCommand";
                         currentSession->global_errno = ENOENT;
@@ -4774,7 +4916,7 @@ int ios_system(const char* inputCmd) {
                 if ((numInterpreter >= 0) && (numInterpreter < numPerlInterpreters)) {
                     params->numInterpreter = numInterpreter;
                     PerlIsRunning[numInterpreter] = true;
-                    NSLog(@"Starting a Perl interpreter: %d", params->numInterpreter);
+                    ios_log("Starting a Perl interpreter: %d", params->numInterpreter);
                     if (numInterpreter > 0) {
                         char suffix[2];
                         suffix[0] = 'A' + (numInterpreter - 1);
@@ -4797,7 +4939,7 @@ int ios_system(const char* inputCmd) {
                     }
                     if (numInterpreter >= numTeXInterpreters) {
                         display_alert(@"Too many TeX scripts", @"There are too many TeX interpreters running at the same time. Try closing some of them.");
-                        NSLog(@"%@", @"Too many TeX scripts running simultaneously.\n");
+                        ios_log("%{public}@", @"Too many TeX scripts running simultaneously.\n");
                         function = &too_many_scripts;
                         functionName = @"notAValidCommand";
                         currentSession->global_errno = ENOENT;
@@ -4858,7 +5000,7 @@ int ios_system(const char* inputCmd) {
                     }
                     if (timeout) {
                         display_alert(@"Too many dash scripts", @"There are too many dash scripts running at the same time. Try closing some of them.");
-                        NSLog(@"%@", @"Too many dash scripts running simultaneously.\n");
+                        ios_log("%{public}@", @"Too many dash scripts running simultaneously.\n");
                         function = &too_many_scripts;
                         functionName = @"notAValidCommand";
                         currentSession->global_errno = ENOENT;
@@ -4868,7 +5010,7 @@ int ios_system(const char* inputCmd) {
                 if ((numInterpreter >= 0) && (numInterpreter < numDashCommands)) {
                     params->numInterpreter = numInterpreter;
                     dashIsRunning[numInterpreter] = true;
-                    NSLog(@"Starting a dash shell: %d", params->numInterpreter);
+                    ios_log("Starting a dash shell: %d", params->numInterpreter);
                     if (numInterpreter > 0) {
                         char suffix[2];
                         suffix[0] = 'A' + (numInterpreter - 1);
@@ -4904,7 +5046,7 @@ int ios_system(const char* inputCmd) {
                     }
                     if (timeout) {
                         display_alert(@"Too many ssh commands", @"There are too many ssh commands running at the same time. Try closing some of them.");
-                        NSLog(@"%@", @"Too many ssh scripts running simultaneously.\n");
+                        ios_log("%{public}@", @"Too many ssh scripts running simultaneously.\n");
                         function = &too_many_scripts;
                         functionName = @"notAValidCommand";
                         currentSession->global_errno = ENOENT;
@@ -4914,7 +5056,7 @@ int ios_system(const char* inputCmd) {
                 if ((numInterpreter >= 0) && (numInterpreter < numSshCommands)) {
                     params->numInterpreter = numInterpreter;
                     sshIsRunning[numInterpreter] = true;
-                    NSLog(@"Starting a ssh command: %d", params->numInterpreter);
+                    ios_log("Starting a ssh command: %d", params->numInterpreter);
                     if (numInterpreter > 0) {
                         char suffix[2];
                         suffix[0] = 'A' + (numInterpreter - 1);
@@ -4926,7 +5068,7 @@ int ios_system(const char* inputCmd) {
             } else if ([commandName isEqualToString: @"curl"]) {
                 if (curlIsRunning) {
                     display_alert(@"Only one curl command at a time", @"Please wait for the other one to end.");
-                    NSLog(@"%@", @"Too many curl commands running simultaneously.\n");
+                    ios_log("%{public}@", @"Too many curl commands running simultaneously.\n");
                     function = &too_many_scripts;
                     functionName = @"notAValidCommand";
                     currentSession->global_errno = ENOENT;
@@ -4937,7 +5079,7 @@ int ios_system(const char* inputCmd) {
             } else if ([commandName isEqualToString: @"scp"] || [commandName isEqualToString: @"sftp"]) {
                 if (scpIsRunning) {
                     display_alert(@"Only one scp or sftp command at a time", @"Please wait for the other one to end.");
-                    NSLog(@"%@", @"Too many scp/sftp commands running simultaneously.\n");
+                    ios_log("%{public}@", @"Too many scp/sftp commands running simultaneously.\n");
                     function = &too_many_scripts;
                     functionName = @"notAValidCommand";
                     currentSession->global_errno = ENOENT;
@@ -4959,7 +5101,7 @@ int ios_system(const char* inputCmd) {
                     }
                     if (numInterpreter >= numRsyncCommands) {
                         display_alert(@"Too many rsync commands", @"There are too many rsync commands running at the same time. Try closing some of them.");
-                        NSLog(@"%@", @"Too many rsync running simultaneously.\n");
+                        ios_log("%{public}@", @"Too many rsync running simultaneously.\n");
                         function = &too_many_scripts;
                         functionName = @"notAValidCommand";
                         currentSession->global_errno = ENOENT;
@@ -4969,7 +5111,7 @@ int ios_system(const char* inputCmd) {
                 if ((numInterpreter >= 0) && (numInterpreter < numRsyncCommands)) {
                     params->numInterpreter = numInterpreter;
                     rsyncIsRunning[numInterpreter] = true;
-                    NSLog(@"Starting a rsync command: %d", params->numInterpreter);
+                    ios_log("Starting a rsync command: %d", params->numInterpreter);
                     if (numInterpreter > 0) {
                         char suffix[2];
                         suffix[0] = 'A' + (numInterpreter - 1);
@@ -4987,7 +5129,8 @@ int ios_system(const char* inputCmd) {
                 if (handle == NULL) {
                     char* errorLoading = strdup(dlerror());
                     fprintf(thread_stderr, "Failed loading %s from %s, cause = %s\n", commandName.UTF8String, libraryName.UTF8String, errorLoading);
-                    NSLog(@"Failed loading %s from %s, cause = %s\n", commandName.UTF8String, libraryName.UTF8String, errorLoading);
+                    fflush(thread_stderr);
+                    ios_log("Failed loading %{public}s from %{public}s, cause = %{public}s\n", commandName.UTF8String, libraryName.UTF8String, errorLoading);
                     NSString* fileLocation = [[NSBundle mainBundle] pathForResource:libraryName ofType:nil];
                     free(errorLoading);
                 } else {
@@ -4999,7 +5142,8 @@ int ios_system(const char* inputCmd) {
                     if (function == NULL) {
                         char* errorLoading = strdup(dlerror());
                         fprintf(thread_stderr, "Failed loading %s from %s, cause = %s\n", functionName.UTF8String, libraryName.UTF8String, errorLoading);
-                        NSLog(@"Failed loading %s from %s, cause = %s\n", commandName.UTF8String, libraryName.UTF8String, errorLoading);
+                        fflush(thread_stderr);
+                        ios_log("Failed loading %{public}s from %{public}s, cause = %{public}s\n", commandName.UTF8String, libraryName.UTF8String, errorLoading);
                         free(errorLoading);
                     }
                 }
@@ -5022,9 +5166,9 @@ int ios_system(const char* inputCmd) {
             params->isPipeIn = (params->stdin != thread_stdin);
             params->isPipeOut = (params->stdout != thread_stdout);
             if (params->stdout != NULL)
-                NSLog(@"params->stdout: %d thread_stdout: %d \n", fileno(params->stdout), fileno(thread_stdout));
+                ios_log("params->stdout: %d thread_stdout: %d \n", fileno(params->stdout), fileno(thread_stdout));
             if (params->stdin != NULL)
-                NSLog(@"params->stdin: %d thread_stdin: %d \n", fileno(params->stdin), fileno(thread_stdin));
+                ios_log("params->stdin: %d thread_stdin: %d \n", fileno(params->stdin), fileno(thread_stdin));
             params->isPipeErr = (params->stderr != thread_stderr) && (params->stderr != params->stdout);
             params->storeRootThread = false;
             pid_t candidate = ios_currentPid();
@@ -5035,7 +5179,7 @@ int ios_system(const char* inputCmd) {
             long rootPid = rootMarker ? strtol(rootMarker, &rootEnd, 10) : -1;
             bool workerRoot = rootMarker && rootEnd != rootMarker && *rootEnd == '\0' &&
                 rootPid >= 0 && params->pid >= 0 && rootPid == params->pid;
-            params->workerEligible = workerRequired(commandName.UTF8String)
+            params->workerEligible = params->workerEligible && workerRequired(commandName.UTF8String)
                 ? (spawnedChild || !workerRoot)
                 : workerWanted(commandName.UTF8String) &&
                     (spawnedChild || ios_getenv("ASHELL_WORKER_PID") == NULL);
@@ -5053,13 +5197,13 @@ int ios_system(const char* inputCmd) {
                 if (debugPath) {
                     char filePath[MAXPATHLEN];
                     if (fcntl(fd, F_GETPATH, filePath) >= 0)
-                        NSLog(@"Descriptor still open = %d path= %s\n", fd, filePath);
+                        ios_log("Descriptor still open = %d path= %{public}s\n", fd, filePath);
                     else
-                        NSLog(@"Descriptor still open = %d (no path)\n", fd);
+                        ios_log("Descriptor still open = %d (no path)\n", fd);
                 }
                 ++numFileDescriptorsOpen ;
             }
-            NSLog(@"\nNum file descriptors opened = %d limit= %llu\n", numFileDescriptorsOpen, limitFilesOpen.rlim_cur);
+            ios_log("\nNum file descriptors opened = %d limit= %llu\n", numFileDescriptorsOpen, limitFilesOpen.rlim_cur);
             // fprintf(stderr, "Num file descriptor = %d\n", numFileDescriptorsOpen);
             // We assume 128 file descriptors will be enough for a single command.
             if (numFileDescriptorsOpen + 128 > limitFilesOpen.rlim_cur) {
@@ -5067,10 +5211,11 @@ int ios_system(const char* inputCmd) {
                 int res = setrlimit(RLIMIT_NOFILE, &limitFilesOpen);
                 // Check the result:
                 getrlimit(RLIMIT_NOFILE, &limitFilesOpen);
-                if (res == 0) NSLog(@"[Info] Increased file descriptors limit to = %llu OPEN_MAX= %d\n", limitFilesOpen.rlim_cur, OPEN_MAX);
-                else NSLog(@"[Warning] Failed to increased file descriptors limit to = %llu\n", limitFilesOpen.rlim_cur);
+                if (res == 0) ios_log("[Info] Increased file descriptors limit to = %llu OPEN_MAX= %d\n", limitFilesOpen.rlim_cur, OPEN_MAX);
+                else ios_log("[Warning] Failed to increased file descriptors limit to = %llu\n", limitFilesOpen.rlim_cur);
             }
-            NSLog(@"Starting command: %s, currentSession->isMainThread: %d", commandName.UTF8String, currentSession->isMainThread);
+            const char* startingCommand = commandName.UTF8String;
+            ios_log("Starting command: %{public}.*s%s, currentSession->isMainThread: %d", COMMAND_LOG_ARGS(startingCommand), currentSession->isMainThread);
             if ([commandName isEqualToString:@"wasm"])
                 params->webAssemblyOrder = startedPreparingWebAssemblyCommand();
             if (currentSession->isMainThread) {
@@ -5126,7 +5271,7 @@ int ios_system(const char* inputCmd) {
                     currentSession->isMainThread = true;
                 }
             } else {
-                NSLog(@"Starting command %s, global_errno= %d\n", command, currentSession->global_errno);
+                ios_log("Starting command %{public}.*s%s, global_errno= %d\n", COMMAND_LOG_ARGS(command), currentSession->global_errno);
                 // Don't send signal if not in main thread. Also, don't join threads.
                 volatile pthread_t _tid_local = NULL;
                 if (createOwnedCommand(&_tid_local, params) == 0) {
@@ -5138,7 +5283,7 @@ int ios_system(const char* inputCmd) {
             }
         } else {
             fprintf(params->stderr, "%s: command not found\n", argv[0]);
-            NSLog(@"%s: command not found\n", argv[0]);
+            ios_log("%{public}.*s%s: command not found\n", COMMAND_LOG_ARGS(argv[0]));
             free(argv);
             // If command output was redirected to a pipe, we still need to close it.
             // (to warn the other command that it can stop waiting)
@@ -5166,7 +5311,7 @@ int ios_system(const char* inputCmd) {
         free(dontExpand);
         free(params);
     }
-    NSLog(@"returning from ios_system, global_errno= %d\n", currentSession->global_errno);
+    ios_log("returning from ios_system, global_errno= %d\n", currentSession->global_errno);
     free(originalCommand); // releases cmd, which was a strdup of inputCommand
     if (!callerOwnsStream(thread_stdin)) fflush(thread_stdin);
     fflush(thread_stdout);
@@ -5266,15 +5411,15 @@ char* ios_getPythonLibraryName(void) {
         } else {
             libraryName = strdup("Python");
         }
-        NSLog(@"ios_getPythonLibraryName: returning %s\n", libraryName);
+        ios_log("ios_getPythonLibraryName: returning %{public}s\n", libraryName);
         return libraryName;
     }
-    NSLog(@"ios_getPythonLibraryName: returning NULL\n");
+    ios_log("ios_getPythonLibraryName: returning NULL\n");
     return NULL;
 }
 
 void ios_releasePythonLibraryName(char* name) {
-    NSLog(@"ios_releasePythonLibraryName: releasing %s\n", name);
+    ios_log("ios_releasePythonLibraryName: releasing %{public}s\n", name);
     if (strlen(name) == 6) {
         PythonIsRunning[0] = false;
     } else {
