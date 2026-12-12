@@ -395,3 +395,52 @@ uv run tests/stock-sftp-shell-escape.py "$SIMULATOR_UDID" "$APP_BUNDLE_ID"
 The test starts one macOS `/usr/sbin/sshd` with `internal-sftp` on a temporary loopback port and runs `sftp -b` from the app's `.profile`. `!echo` and `!ls` must print their output, batch `!cat` must return on EOF without waiting for terminal input, `!cat < file` must print the supplied file, a missing command must produce `Shell exited with status N`, a bare `!` must report `Interactive local shell is not available`, and a following `pwd` must reach the server. It then sets the app's `worker_limit` to 2, which `sftp` and its `ssh` use up, and checks that `!echo` reports `all shell workers are in use` and that `sftp` continues. The previous `worker_limit` is restored. A passing run prints `STOCK_SFTP_SHELL_ESCAPE_PASS`. Before the change, `sftp` prints `Couldn't fork: Operation not supported` and never exits, so both cases time out.
 
 Use `--controls` with AXe installed to test the paired a-Shell worker protocol on the same fixture. The driver verifies that a local `sleep` has started before Ctrl-C and that `cat` opens its output before supplying a line and pressing Ctrl-D. After each key the same SFTP connection must answer `pwd`. Ctrl-D must preserve exact input bytes with or without a final newline, and an immediately typed `pwd` must stay with SFTP rather than reaching `cat`. Ctrl-C must report status 130. The idle cases check that both keys still return to the local a-Shell prompt when no escape is active. The driver reads these results from files rather than screenshots.
+
+# Worker crash handler
+
+`crash-handler.m` runs the registered command `crash-handler shell VARIANT` through `ios_fork`, `ios_system` and `ios_waitpid`. That command plays the shell: it runs `crash-handler VARIANT` as a child, waits for it, then prints `status=N` and `alive`. `fault` dereferences NULL on the child's command thread; `thread` does it on a thread the child creates and joins; `stdio` faults inside `fprintf` to the stdout it shares with the shell, holding that stream's lock; `nullout` sets `thread_stdout` to NULL before it faults; `badstream` sets `thread_stdin` to an invalid pointer, so ending the command faults again; `pipe` raises SIGPIPE twice, then dereferences NULL. `--worker` sets `ASHELL_WORKER_PID`, as a-Shell shell workers do. The host prints the command's stdout and stderr; exit 124 means the shell never got control back.
+
+Build it like `signal-handlers.m`, with `-I .` for `ios_spawn.h`, the command built from `tests/crash-handler-command.c` as `@rpath/CrashHandler.framework/CrashHandler`, and `crash-handler` → `["@rpath/CrashHandler.framework/CrashHandler","crash_handler_main","","none"]` in `commandDictionary.plist`. Run each row with `xcrun simctl spawn "$SIMULATOR_UDID" .build/crash-handler/crash-handler [--worker] fault|thread|stdio|nullout|badstream|pipe`.
+
+Expected:
+
+- `fault` and `thread` (the app process): unchanged, `status=1` with `segmentation fault`, and `status=0` (the thread fault is swallowed). `stdio`, `nullout`, `badstream` and `pipe` still exit 124 there: the app process keeps its old handler.
+- `--worker fault`: `status=139`, `alive`, exit 0. Before the fix the shell got `status=1`.
+- `--worker thread`: the process dies by SIGSEGV (`simctl spawn` exits 139) and a `crash-handler-*.ips` in `~/Library/Logs/DiagnosticReports` shows the triggered thread in `fault`. Before the fix the fault was swallowed and the shell got `status=0`.
+- `--worker nullout`: `status=139`, `alive`, exit 0. Before the fix, ending the command faulted on the NULL stream inside the handler, where SIGSEGV is blocked, and the thread hung (exit 124). This models the `man ls` hang with a read-only `$HOME/tmp`.
+- `--worker badstream`: the second fault crashes the process (`simctl spawn` exits 139, the crash report's triggered thread is in `funlockfile`) instead of hanging (exit 124).
+- `--worker stdio`: `status=139`, `alive`, exit 0. Before the fix the dead command kept the stream locked, the shell never got control back and the host exited 124 on its alarm.
+- `--worker pipe`: one `pipe error`, then `segmentation fault`, `status=139`, `alive`, exit 0. Before the fix the SIGPIPE used up the handler's only call, so the handler returned on the SIGSEGV without ending the command and the host exited 124 on its alarm.
+# mandoc pager in a worker
+
+`mandoc-worker-pager.sh` runs `man ls` with a pager in a tmux pane of an installed a-Shell mini on an arm64 iOS Simulator. A pane runs in a shell worker extension, whose `HOME` is the app's container and whose `TMPDIR` is the extension's `NSTemporaryDirectory()`: its own `tmp` on a device, the Simulator's shared `data/tmp` on a Simulator. On a device the worker cannot write the app's `$HOME/tmp`; the Simulator does not enforce that, so the test makes the app's `tmp` read-only for the run and restores it afterwards. The test stops a-Shell mini on that Simulator before it starts and again when it finishes. Install the app with the mandoc framework under test, with the worker extensions signed for the app group (tmux needs it), boot the Simulator, then run:
+
+```sh
+bash tests/mandoc-worker-pager.sh "$SIMULATOR_UDID"
+```
+
+The test replaces `.profile` for one launch and works in a new `Documents/mandoc-worker-pager-XXXXXX` directory; afterwards it restores `.profile` and the mode of `tmp` and removes that directory. It refuses a `.profile` that is a symlink. Do not run two copies against the same app. A passing run prints `status=0` and `MANDOC_WORKER_PAGER_PASS`; it requires the LS(1) page, a pager file in the `TMPDIR` the worker reports, and a clean restore. The published Auxiliary mandoc writes the pager files to `$HOME/tmp`, does not check `tag_init()` for failure and prints `segmentation fault`; with the recipe before this change `man` prints `cannot create pager temporary files` and exits with status 6. Both print `MANDOC_WORKER_PAGER_FAIL`.
+# WebAssembly command detection
+
+`command-sniff.m` puts a 64 MB WebAssembly file without a `.wasm` suffix in `PATH` and runs it through `ios_system`, once by name (`direct`) and once from a `#! bigtool` script (`shebang`). A test `wasm` command records the module path it receives. The test passes when that path is the module and the process's peak physical footprint grows by less than 16 MB. In a-Shell, commands run in shell worker extensions with a memory limit of about 35 MB, so reading a large module there to find its signature kills the worker.
+
+Build the framework as above, then compile and run each case on an owned Simulator, in a directory that does not exist yet:
+
+```sh
+mkdir -p .build/command-sniff/Frameworks
+cp -R .build/window-size/Release-iphonesimulator/ios_system.framework .build/command-sniff/Frameworks/
+cp Resources/commandDictionary.plist .build/command-sniff/
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -isysroot "$(xcrun --sdk iphonesimulator --show-sdk-path)" -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror -I ios_system -I . -F .build/command-sniff/Frameworks -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks -Wl,-export_dynamic tests/command-sniff.m -o .build/command-sniff/command-sniff
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/command-sniff/command-sniff" direct "$PWD/.build/command-sniff/run-direct"
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/command-sniff/command-sniff" shebang "$PWD/.build/command-sniff/run-shebang"
+```
+
+Each case exits 0 and prints `PASS` with a peak growth of a few hundred KB. Before the bounded read, both cases print `FAIL` with a growth of about 192 MB: the whole file, plus its conversion to a string. Delete the run directories afterwards; each holds the 64 MB module.
+
+The `short` case puts files of 0 to 3 bytes, files whose first line is 1 or 2 bytes starting with a NUL byte (`\0a\nsm`, `\0\nasm`), a 4-byte file `\0éa` that decodes to 3 characters, scripts `#! nulcut` and `#! nulutf8`, and a 4-byte `\0asm` file in `PATH` and runs each by name, scripts first:
+
+```sh
+xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/command-sniff/command-sniff" short "$PWD/.build/command-sniff/run-short"
+```
+
+It exits 0 when only the 4-byte `\0asm` file reaches the `wasm` command. Files under 4 bytes never reach detection because `isRealCommand` requires a 4-byte read. The two scripts run first, so their interpreter lookup in `beforeScriptCommandName` is checked before `ios_system` sees the same files by name. If a detection site reads the signature as a 3-character substring of the decoded text, `script` (in `beforeScriptCommandName`) or `nulcut` (in `ios_system`) ends the process with `NSInvalidArgumentException: Range {1, 3} out of bounds; string length 2`. With a byte-length check alone, `utf8script` ends it with `string length 3`, because the 4 bytes of `\0éa` decode to 3 characters.

@@ -1,5 +1,5 @@
 diff --git i/main.c w/main.c
-index b91c158..e74a3f6 100644
+index b91c158..315cdff 100644
 --- i/main.c
 +++ w/main.c
 @@ -132,9 +132,10 @@ main(int argc, char *argv[])
@@ -19,7 +19,7 @@ index b91c158..e74a3f6 100644
  	setprogname(progname);
  #endif
  
-+	saved_stdout = stdout;
++	saved_stdout = thread_stdout;
  	mandoc_msg_setoutfile(stderr);
  	if (strncmp(progname, "mandocdb", 8) == 0 ||
  	    strcmp(progname, BINM_MAKEWHATIS) == 0)
@@ -28,7 +28,7 @@ index b91c158..e74a3f6 100644
  		if (use_pager) {
  			tag_files = tag_init();
 +			if (tag_files == NULL) {
-+				fputs("cannot create pager temporary files\n", stderr);
++				fputs("cannot create pager temporary files\n", thread_stderr);
 +				exit((int)MANDOCLEVEL_SYSERR);
 +			}
  			tag_files->tagname = conf.output.tag;
@@ -39,27 +39,33 @@ index b91c158..e74a3f6 100644
  				use_pager = 0;
  				tag_files = tag_init();
 +				if (tag_files == NULL) {
-+					fputs("cannot create pager temporary files\n", stderr);
++					fputs("cannot create pager temporary files\n", thread_stderr);
 +					exit((int)MANDOCLEVEL_SYSERR);
 +				}
  				tag_files->tagname = conf.output.tag;
  			}
  
-@@ -546,6 +556,9 @@ main(int argc, char *argv[])
- 			if (ferror(stdout)) {
+@@ -543,9 +553,12 @@ main(int argc, char *argv[])
+ 				    conf.output.synopsisonly);
+ 			mandoc_msg_setinfilename(NULL);
+ 
+-			if (ferror(stdout)) {
++			if (ferror(thread_stdout)) {
  				if (tag_files != NULL) {
  					warn("%s", tag_files->ofn);
-+					fclose(stdout);
-+					stdout = saved_stdout;
++					fclose(thread_stdout);
++					thread_stdout = saved_stdout;
 +					tag_write();
  					tag_unlink();
  					tag_files = NULL;
  				} else
-@@ -615,52 +628,16 @@ out:
+@@ -614,53 +627,17 @@ out:
+ 	 */
  
  	if (tag_files != NULL) {
- 		fclose(stdout);
-+		stdout = saved_stdout;
+-		fclose(stdout);
++		fclose(thread_stdout);
++		thread_stdout = saved_stdout;
  		tag_write();
 -		man_pgid = getpgid(0);
 -		tag_files->tcpgid = man_pgid == getpid() ?
@@ -117,6 +123,24 @@ index b91c158..e74a3f6 100644
  		}
  		tag_unlink();
  	}
+@@ -974,7 +951,7 @@ passthrough(const char *file, int fd, int synopsis_only)
+ 	line = NULL;
+ 	linesz = 0;
+ 
+-	if (fflush(stdout) == EOF) {
++	if (fflush(thread_stdout) == EOF) {
+ 		syscall = "fflush";
+ 		goto fail;
+ 	}
+@@ -1068,7 +1045,7 @@ toptions(struct curparse *curp, char *arg)
+ 		curp->outtype = OUTT_ASCII;
+ 	else if (0 == strcmp(arg, "lint")) {
+ 		curp->outtype = OUTT_LINT;
+-		mandoc_msg_setoutfile(stdout);
++		mandoc_msg_setoutfile(thread_stdout);
+ 		mandoc_msg_setmin(MANDOCERR_BASE);
+ 	} else if (0 == strcmp(arg, "tree"))
+ 		curp->outtype = OUTT_TREE;
 @@ -1156,7 +1133,6 @@ woptions(struct curparse *curp, char *arg)
  static pid_t
  spawn_pager(struct tag_files *tag_files)
@@ -166,7 +190,7 @@ index b91c158..e74a3f6 100644
 +	return pager_pid;
  }
 diff --git i/tag.c w/tag.c
-index 473ea7b..9a5cd7b 100644
+index 473ea7b..d659054 100644
 --- i/tag.c
 +++ w/tag.c
 @@ -17,6 +17,9 @@
@@ -188,14 +212,14 @@ index 473ea7b..9a5cd7b 100644
  static struct ohash	 tag_data;
  static struct tag_files	 tag_files;
  
-@@ -56,49 +57,36 @@ static struct tag_files	 tag_files;
+@@ -56,49 +57,46 @@ static struct tag_files	 tag_files;
  struct tag_files *
  tag_init(void)
  {
 -	struct sigaction	 sa;
 -	int			 ofd;
 +	FILE			*output;
-+	const char		*home;
++	const char		*base;
 +	char			 tmpdir[PATH_MAX];
 +	int			 ofd, len;
  
@@ -212,11 +236,14 @@ index 473ea7b..9a5cd7b 100644
 -	sigaction(SIGINT, &sa, NULL);
 -	sigaction(SIGTERM, &sa, NULL);
 -
--	/*
+ 	/*
 -	 * POSIX requires that a process calling tcsetpgrp(3)
 -	 * from the background gets a SIGTTOU signal.
 -	 * In that case, do not stop.
--	 */
++	 * Use command-local streams and sandbox-writable temporary files.
++	 * Prefer TMPDIR: a shell worker extension cannot write $HOME/tmp,
++	 * and its TMPDIR names the extension's own temporary directory.
+ 	 */
 -
 -	sa.sa_handler = SIG_IGN;
 -	sigaction(SIGTTOU, &sa, NULL);
@@ -224,12 +251,13 @@ index 473ea7b..9a5cd7b 100644
 -	/* Save the original standard output for use by the pager. */
 -
 -	if ((tag_files.ofd = dup(STDOUT_FILENO)) == -1)
-+	/* Use command-local streams and sandbox-writable temporary files. */
 +	tag_files.ofd = -1;
-+	home = getenv("HOME");
-+	if (home == NULL || *home == '\0')
++	if ((base = getenv("TMPDIR")) != NULL && *base != '\0')
++		len = snprintf(tmpdir, sizeof(tmpdir), "%s", base);
++	else if ((base = getenv("HOME")) != NULL && *base != '\0')
++		len = snprintf(tmpdir, sizeof(tmpdir), "%s/tmp", base);
++	else
 +		goto fail;
-+	len = snprintf(tmpdir, sizeof(tmpdir), "%s/tmp", home);
 +	if (len < 0 || len >= (int)sizeof(tmpdir) ||
 +	    snprintf(tag_files.ofn, sizeof(tag_files.ofn),
 +	    "%s/man.XXXXXXXXXX", tmpdir) >= (int)sizeof(tag_files.ofn) ||
@@ -253,11 +281,15 @@ index 473ea7b..9a5cd7b 100644
 +	if ((output = fdopen(ofd, "w")) == NULL)
  		goto fail;
 -	close(ofd);
-+	stdout = output;
++	/*
++	 * Name thread_stdout, not stdout: without a stdout macro the
++	 * process stream would change and output would bypass the pager.
++	 */
++	thread_stdout = output;
  
  	/*
  	 * Set up the ohash table to collect output line numbers
-@@ -109,13 +97,14 @@ tag_init(void)
+@@ -109,13 +107,14 @@ tag_init(void)
  	return &tag_files;
  
  fail:
@@ -277,7 +309,7 @@ index 473ea7b..9a5cd7b 100644
  	*tag_files.ofn = '\0';
  	*tag_files.tfn = '\0';
  	tag_files.ofd = -1;
-@@ -246,32 +235,8 @@ tag_write(void)
+@@ -246,32 +245,8 @@ tag_write(void)
  void
  tag_unlink(void)
  {
