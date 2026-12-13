@@ -17,6 +17,7 @@
 #include <sys/param.h>
 #include <stdatomic.h>
 #include <dlfcn.h>  // for dlopen()/dlsym()/dlclose()
+#include <os/log.h>
 
 #include "ios_error.h"
 #include "ios_spawn.h"
