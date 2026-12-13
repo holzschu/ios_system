@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include "ios_spawn.h"
+#include "ios_pid_slots.h"
 #include <stdatomic.h>
 #import <UIKit/UIKit.h>
 
@@ -459,7 +460,7 @@ static __thread bool spawnedChild = false;
 static __thread bool spawnAsync = false;
 
 // Exit status of each virtual pid, so concurrent commands do not share the session's global_errno.
-#define IOS_PID_STATUS_SLOTS 128 // Matches IOS_MAX_THREADS in libc_replacement.c (virtual PIDs 1..127).
+#define IOS_PID_STATUS_SLOTS IOS_PID_SLOTS
 // The worker proxy thread for each virtual pid; other threads sharing that pid receive signals normally.
 static _Atomic(pthread_t) pidWorkerThread[IOS_PID_STATUS_SLOTS];
 static _Atomic int pidWorkerSignal[IOS_PID_STATUS_SLOTS];
@@ -467,6 +468,11 @@ static pthread_mutex_t pidUsageMutex = PTHREAD_MUTEX_INITIALIZER;
 static struct rusage pidUsage[IOS_PID_STATUS_SLOTS];
 static bool pidUsageAvailable[IOS_PID_STATUS_SLOTS];
 static bool pidWasSpawned[IOS_PID_STATUS_SLOTS];
+static bool pidWorkerReaping[IOS_PID_STATUS_SLOTS];
+extern pid_t ios_reserveWorkerPid(void);
+extern void ios_storeWorkerThread(pid_t pid, pthread_t thread);
+extern void ios_dropWorkerPid(pid_t pid);
+extern void ios_waitForThreadCompletion(pid_t pid);
 
 // pid of the command running on this thread, so exit() can record its status too.
 static __thread pid_t commandPid = -1;
@@ -486,26 +492,43 @@ static void recordPidStatus(int status) {
     ios_storePidStatus(commandPid, status);
 }
 
+static void abandonWorkerReap(void *argument) {
+    pid_t pid = *(pid_t *)argument;
+    pthread_mutex_lock(&pidUsageMutex);
+    pidWorkerReaping[pid] = false;
+    pthread_mutex_unlock(&pidUsageMutex);
+}
+
 pid_t ios_wait4(pid_t pid, int *status, int options, struct rusage *usage, int *available) {
     if (available) *available = 0;
     if (usage) memset(usage, 0, sizeof(*usage));
     if ((options != 0 && options != WNOHANG) || (usage && !available)) { errno = EINVAL; return -1; }
-    if (pid < 0 || pid >= IOS_PID_STATUS_SLOTS) { errno = ECHILD; return -1; }
+    if (pid <= 0 || pid >= IOS_PID_STATUS_SLOTS) { errno = ECHILD; return -1; }
     pthread_mutex_lock(&pidUsageMutex);
-    bool spawned = pidWasSpawned[pid];
-    pthread_mutex_unlock(&pidUsageMutex);
-    if (!spawned) { errno = ECHILD; return -1; }
+    if (!pidWasSpawned[pid] || pidWorkerReaping[pid]) {
+        pthread_mutex_unlock(&pidUsageMutex);
+        errno = ECHILD;
+        return -1;
+    }
     if (options == WNOHANG && ios_getThreadId(pid) != 0) {
+        pthread_mutex_unlock(&pidUsageMutex);
         return 0;
     }
-    ios_waitpid(pid);
-    int result = ios_pidStatus(pid);
-    if (result < 0) { errno = ECHILD; return -1; }
-    if (status) *status = W_EXITCODE(result, 0);
+    pidWorkerReaping[pid] = true;
+    pthread_mutex_unlock(&pidUsageMutex);
+
+    pthread_cleanup_push(abandonWorkerReap, &pid);
+    if (options == 0) ios_waitForThreadCompletion(pid);
+    if (status) *status = W_EXITCODE(ios_pidStatus(pid), 0);
     pthread_mutex_lock(&pidUsageMutex);
     if (usage && pidUsageAvailable[pid]) *usage = pidUsage[pid];
     if (available) *available = pidUsageAvailable[pid];
+    pidWasSpawned[pid] = false;
+    pidWorkerReaping[pid] = false;
     pthread_mutex_unlock(&pidUsageMutex);
+    pthread_cleanup_pop(0);
+    // Allow the allocator to overwrite status only after the reap has copied it.
+    ios_dropWorkerPid(pid);
     return pid;
 }
 
@@ -1522,6 +1545,8 @@ typedef struct {
     functionParameters command;
     admittedWorker worker;
     atomic_uint escapeControl;
+    void *start;
+    bool admitted;
 } spawnedWorker;
 
 static void spawnedWorkerCleanup(void *argument) {
@@ -1533,18 +1558,25 @@ static void spawnedWorkerCleanup(void *argument) {
     fclose(spawned->command.stdin);
     fclose(spawned->command.stdout);
     fclose(spawned->command.stderr);
-    ios_releaseBackgroundThreadId(spawned->command.pid);
+    ios_storeWorkerThread(spawned->command.pid, NULL);
     free(spawned);
 }
 static void *spawnedWorkerMain(void *argument) {
     spawnedWorker *spawned = argument;
+    dispatch_semaphore_t start = CFBridgingRelease(spawned->start);
+    dispatch_semaphore_wait(start, DISPATCH_TIME_FOREVER);
+    if (!spawned->admitted) {
+        CFBridgingRelease(spawned->worker.ready);
+        spawnedWorkerCleanup(spawned);
+        return NULL;
+    }
     functionParameters *p = &spawned->command;
     commandPid = p->pid;
     currentSession = NULL;
     thread_stdin = p->stdin;
     thread_stdout = p->stdout;
     thread_stderr = p->stderr;
-    ios_storeThreadIdForPid(p->pid, pthread_self());
+    ios_storeWorkerThread(p->pid, pthread_self());
     pthread_cleanup_push(spawnedWorkerCleanup, spawned);
     if (spawned->worker.escapeControl) {
         pthread_mutex_lock(&sftpEscapeMutex);
@@ -1565,9 +1597,7 @@ static int spawnWorker(pid_t *pid, const char *path,
     if (pid == NULL || path == NULL || argv == NULL || argv[0] == NULL) return EINVAL;
     if (attributes != NULL) return ENOTSUP;
     int (*spawn)(const char *, const char *, unsigned, unsigned, const char *const *, workerPaneOptions *, int *, void **) = workerAPI("spawn_ex");
-    int (*cancel)(void *) = workerAPI("cancel");
-    void (*release)(void *) = workerAPI("release");
-    if (!spawn || !cancel || !release || !workerAPI("poll") ||
+    if (!spawn || !workerAPI("cancel") || !workerAPI("release") || !workerAPI("poll") ||
         !workerAPI("close_stdin")) return ENOTSUP;
     int descriptors[3] = { fileno(thread_stdin), fileno(thread_stdout), fileno(thread_stderr) };
     if (actions) {
@@ -1615,39 +1645,46 @@ static int spawnWorker(pid_t *pid, const char *path,
     child->worker.fd = -1;
     int cancellationState;
     pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellationState);
-    int error = directory ? spawn(line.UTF8String, directory, 80, 24,
-        (const char *const *)envp, &options, &child->worker.fd, &child->worker.job) : errno;
-    if (error != 0) {
+    pid_t childPid = directory ? ios_reserveWorkerPid() : -1;
+    if (childPid < 0) {
+        int error = errno;
         for (int i = 0; i < 3; i++) fclose(*streams[i]);
         free(child);
         pthread_setcancelstate(cancellationState, NULL);
         return error;
     }
-    child->worker.errFd = options.stderr_fd;
-    child->command.pid = ios_fork();
-    pthread_mutex_lock(&pidUsageMutex);
-    pidWasSpawned[child->command.pid] = true;
-    pidUsageAvailable[child->command.pid] = false;
-    pthread_mutex_unlock(&pidUsageMutex);
+    child->command.pid = childPid;
     child->command.isPipeIn = true;
-    pid_t childPid = child->command.pid;
+    dispatch_semaphore_t start = dispatch_semaphore_create(0);
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    child->start = (__bridge_retained void *)start;
     child->worker.ready = (__bridge_retained void *)ready;
     pthread_t thread;
-    error = pthread_create(&thread, NULL, spawnedWorkerMain, child);
+    int error = pthread_create(&thread, NULL, spawnedWorkerMain, child);
     if (error) {
+        CFBridgingRelease(child->start);
         CFBridgingRelease(child->worker.ready);
-        ios_storeThreadIdForPid(childPid, NULL);
-        cancel(child->worker.job);
-        release(child->worker.job);
-        close(child->worker.fd);
-        if (child->worker.errFd >= 0) close(child->worker.errFd);
-        for (int i = 0; i < 3; i++) fclose(*streams[i]);
-        free(child);
+        spawnedWorkerCleanup(child);
+        ios_dropWorkerPid(childPid);
+        pthread_setcancelstate(cancellationState, NULL);
+        return error;
+    }
+    // Do not let the broker start a command until both PID and proxy are available.
+    error = spawn(line.UTF8String, directory, 80, 24,
+        (const char *const *)envp, &options, &child->worker.fd, &child->worker.job);
+    child->worker.errFd = options.stderr_fd;
+    child->admitted = error == 0;
+    dispatch_semaphore_signal(start);
+    if (error) {
+        pthread_join(thread, NULL);
+        ios_dropWorkerPid(childPid);
         pthread_setcancelstate(cancellationState, NULL);
         return error;
     }
     dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+    pthread_mutex_lock(&pidUsageMutex);
+    pidWasSpawned[childPid] = true;
+    pthread_mutex_unlock(&pidUsageMutex);
     *pid = childPid;
     pthread_detach(thread);
     pthread_setcancelstate(cancellationState, NULL);
@@ -2996,6 +3033,10 @@ static int splitCommandAndExecute(char* command) {
         if ((nextAnd == NULL) && (nextOr == NULL)) {
             // Only one command left
             pid_t pid = ios_fork();
+            if (pid < 0) {
+                fprintf(thread_stderr, "sh: cannot allocate command PID: %s\n", strerror(errno));
+                return 1;
+            }
             returnValue = ios_system(command);
             ios_log("Started command, stored last_thread= %p pid: %d", currentSession->lastThreadId, pid);
             ios_waitpid(pid);
@@ -3015,6 +3056,10 @@ static int splitCommandAndExecute(char* command) {
         }
         command[nextCommandPosition] = 0; // terminate string
         pid_t pid = ios_fork();
+        if (pid < 0) {
+            fprintf(thread_stderr, "sh: cannot allocate command PID: %s\n", strerror(errno));
+            return 1;
+        }
         returnValue = ios_system(command);
         ios_log("Started command (2), stored last_thread= %p", currentSession->lastThreadId);
         ios_waitpid(pid);
@@ -3088,6 +3133,11 @@ int sh_main(int argc, char** argv) {
         // Only one command left
         argv[0][0] = 'h';  // prevent termination?
         pid_t pid = ios_fork();
+        if (pid < 0) {
+            fprintf(thread_stderr, "sh: cannot allocate command PID: %s\n", strerror(errno));
+            free(newCommand);
+            return 1;
+        }
         int returnValue = ios_system(newCommand);
         ios_waitpid(pid);
         free(newCommand);

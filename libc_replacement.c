@@ -6,6 +6,7 @@
 //  Copyright © 2018 Nicolas Holzschuch. All rights reserved.
 //
 #include <stdlib.h>
+#include <stdbool.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -19,6 +20,8 @@
 #include <os/log.h>
 
 #include "ios_error.h"
+#include "ios_spawn.h"
+#include "ios_pid_slots.h"
 #undef write
 #undef fwrite
 #undef puts
@@ -186,9 +189,10 @@ int ios_putw(int w, FILE *stream) {
 
 // Fake process IDs to go with fake forking:
 // You will still need to edit your code to make sure you go through both branches.
-#define IOS_MAX_THREADS 128
-static _Atomic(pthread_t) thread_ids[IOS_MAX_THREADS];
-static _Atomic int command_status[IOS_MAX_THREADS];
+static _Atomic(pthread_t) thread_ids[IOS_PID_SLOTS];
+static _Atomic int command_status[IOS_PID_SLOTS];
+// A completed strict worker still owns its slot until ios_wait4 reaps it.
+static _Atomic bool reservedWorkerPid[IOS_PID_SLOTS];
 static pthread_mutex_t thread_completion_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t thread_completed = PTHREAD_COND_INITIALIZER;
 
@@ -199,13 +203,13 @@ static void notify_thread_completion(void) {
 }
 // A session can have several children; its last status does not identify a PID.
 void ios_storePidStatus(pid_t pid, int status) {
-    if (pid > 0 && pid < IOS_MAX_THREADS)
+    if (pid > 0 && pid < IOS_PID_SLOTS)
         atomic_store(&command_status[pid], status & 0xff);
 }
 
 void ios_storeCommandStatus(int status) {
     pthread_t thread = pthread_self();
-    for (int pid = 1; pid < IOS_MAX_THREADS; pid++) {
+    for (int pid = 1; pid < IOS_PID_SLOTS; pid++) {
         if (atomic_load(&thread_ids[pid]) == thread) {
             ios_storePidStatus(pid, status);
             return;
@@ -214,19 +218,19 @@ void ios_storeCommandStatus(int status) {
 }
 
 int ios_pidStatus(pid_t pid) {
-    return pid > 0 && pid < IOS_MAX_THREADS ? atomic_load(&command_status[pid]) : -1;
+    return pid > 0 && pid < IOS_PID_SLOTS ? atomic_load(&command_status[pid]) : -1;
 }
 
 static int wait_status(pid_t pid) {
-    return pid > 0 && pid < IOS_MAX_THREADS ?
+    return pid > 0 && pid < IOS_PID_SLOTS ?
         atomic_load(&command_status[pid]) : ios_getCommandStatus();
 }
 
-static int numVariablesSet[IOS_MAX_THREADS];
-static char** environment[IOS_MAX_THREADS];
-static char** copyEnvironment[IOS_MAX_THREADS];
-static char previousDirectory[IOS_MAX_THREADS][MAXPATHLEN];
-static int previousPid[IOS_MAX_THREADS];
+static int numVariablesSet[IOS_FIRST_WORKER_PID];
+static char** environment[IOS_FIRST_WORKER_PID];
+static char** copyEnvironment[IOS_FIRST_WORKER_PID];
+static char previousDirectory[IOS_FIRST_WORKER_PID][MAXPATHLEN];
+static int previousPid[IOS_FIRST_WORKER_PID];
 
 static int pid_overflow = 0;
 static pid_t current_pid = 0;
@@ -274,7 +278,7 @@ void makeLocal(void) {
 
 inline pthread_t ios_getThreadId(pid_t pid) {
     // return ios_getLastThreadId(); // previous behaviour
-    if (pid >= IOS_MAX_THREADS) { return -1; }
+    if (pid < 0 || pid >= IOS_PID_SLOTS) { return -1; }
     return thread_ids[pid];
 }
 
@@ -283,86 +287,85 @@ void newPreviousDirectory(void) {
     getwd(previousDirectory[current_pid]);
 }
 
+static bool pidSlotAvailable(pid_t pid) {
+    return atomic_load(&thread_ids[pid]) == 0 && !atomic_load(&reservedWorkerPid[pid]);
+}
+
 // Called with thread_completion_mutex held: is there a pid that no command uses?
 static int pidSlotIsFree(void) {
-    for (int p = 1; p < IOS_MAX_THREADS; p++)
-        if (atomic_load(&thread_ids[p]) == 0) return 1;
+    for (int p = 1; p < IOS_FIRST_WORKER_PID; p++)
+        if (pidSlotAvailable(p)) return 1;
     return 0;
 }
 
-// We do not recycle process ids too quickly to avoid collisions.
+void ios_dropWorkerPid(pid_t pid) {
+    atomic_store(&reservedWorkerPid[pid], false);
+}
+
+// The caller holds pid_mtx. Workers get a slot, not a host thread's cwd or environment.
 void storeEnvironment(char* envp[]);
 extern void ios_resetPidWorkerState(pid_t pid);
-static inline const pid_t ios_nextAvailablePid(void) {
-    ios_cleanupWait(); // Don't start a command while another is ending.
-    // fprintf(stderr, "Locking in ios_nextAvailablePid\n");
+static pid_t claimPidSlot(pid_t pid, bool worker) {
+    if (!worker) last_allocated_pid = pid;
+    reservedWorkerPid[pid] = worker;
+    command_status[pid] = 130; // Cancellation before a recorded exit.
+    ios_resetPidWorkerState(pid);
+    thread_ids[pid] = -1; // Not yet started
+    if (worker) {
+        pthread_mutex_unlock(&pid_mtx);
+    } else {
+        pid_t parent = current_pid;
+        char **currentEnvironment = environmentVariables(parent);
+        current_pid = pid;
+        numVariablesSet[pid] = 0;
+        environment[pid] = NULL;
+        storeEnvironment(currentEnvironment);
+        getwd(previousDirectory[pid]);
+        previousPid[pid] = parent;
+        // Ordinary command registration releases pid_mtx.
+    }
+    return pid;
+}
+
+static pid_t ios_nextAvailablePid(bool worker) {
+    if (!worker) ios_cleanupWait(); // Don't start an ordinary command while another is ending.
     pthread_mutex_lock(&pid_mtx);
-    char** currentEnvironment = environmentVariables(current_pid);
-    int previousPidId = current_pid;
-    if (!pid_overflow && (last_allocated_pid < IOS_MAX_THREADS - 1)
-        && (thread_ids[last_allocated_pid+1] == 0)) {
-        current_pid = last_allocated_pid + 1;
-        last_allocated_pid = current_pid;
-        command_status[current_pid] = 130; // Cancellation before a recorded exit.
-        ios_resetPidWorkerState(current_pid);
-        thread_ids[current_pid] = -1; // Not yet started
-        numVariablesSet[current_pid] = 0;
-        environment[current_pid] = NULL;
-        storeEnvironment(currentEnvironment); // duplicate the environment variables
-        getwd(previousDirectory[current_pid]); // store current working directory
-        previousPid[current_pid] = previousPidId;
-        // fprintf(stderr, "Returning from ios_nextAvailablePid, pid= %d\n", current_pid);
-        return current_pid;
+    if (worker) {
+        for (pid_t pid = IOS_FIRST_WORKER_PID; pid < IOS_PID_SLOTS; pid++)
+            if (pidSlotAvailable(pid)) return claimPidSlot(pid, true);
+        pthread_mutex_unlock(&pid_mtx);
+        errno = EAGAIN;
+        return -1;
     }
-    // We've already started more than IOS_MAX_THREADS threads.
-    if (!pid_overflow) current_pid = 0; // first time over the limit
+    // We do not recycle ordinary process ids too quickly to avoid collisions.
+    if (!pid_overflow && last_allocated_pid < IOS_FIRST_WORKER_PID - 1 &&
+        pidSlotAvailable(last_allocated_pid + 1))
+        return claimPidSlot(last_allocated_pid + 1, false);
+
     pid_overflow = 1;
-    int scanned = 0;
-    while (1) {
-        if (++scanned > IOS_MAX_THREADS) {
-            // Every slot is taken: wait for a command to end instead of spinning. pid_mtx is released while
-            // waiting, because an ending command waits for it before it frees its slot.
-            current_pid = previousPidId;
-            pthread_mutex_unlock(&pid_mtx);
-            // pthread_cond_wait is a cancellation point and a cancelled thread would leave it holding
-            // thread_completion_mutex, which every ending command takes. Cancel arrives after the wait.
-            int cancellation;
-            pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
-            pthread_mutex_lock(&thread_completion_mutex);
-            while (!pidSlotIsFree()) pthread_cond_wait(&thread_completed, &thread_completion_mutex);
-            pthread_mutex_unlock(&thread_completion_mutex);
-            pthread_setcancelstate(cancellation, NULL);
-            pthread_mutex_lock(&pid_mtx);
-            currentEnvironment = environmentVariables(previousPidId); // ios_setenv may have reallocated it meanwhile
-            scanned = 0;
+    for (;;) {
+        for (int scanned = 0; scanned < IOS_FIRST_WORKER_PID - 1; scanned++) {
+            pid_t candidate = last_allocated_pid == IOS_FIRST_WORKER_PID - 1 ? 1 : last_allocated_pid + 1;
+            last_allocated_pid = candidate;
+            if (pidSlotAvailable(candidate)) return claimPidSlot(candidate, false);
         }
-        current_pid = last_allocated_pid + 1;
-        last_allocated_pid = current_pid;
-        if (current_pid >= IOS_MAX_THREADS) {
-            current_pid = 1;
-            last_allocated_pid = 1;
-        }
-        pthread_t thread_pid = ios_getThreadId(current_pid);
-        if (thread_pid == 0) { // We found a not-active pid
-            command_status[current_pid] = 130; // Cancellation before a recorded exit.
-            ios_resetPidWorkerState(current_pid);
-            thread_ids[current_pid] = -1; // Not yet started
-            numVariablesSet[current_pid] = 0;
-            environment[current_pid] = NULL;
-            storeEnvironment(currentEnvironment); // duplicate the environment variables
-            getwd(previousDirectory[current_pid]); // store current working directory
-            previousPid[current_pid] = previousPidId;
-            // fprintf(stderr, "Returning from ios_nextAvailablePid, pid= %d\n", current_pid);
-            return current_pid;
-        }
-        // Dangerous: if the process is already killed, this wil crash
-        /*
-        if (pthread_kill(thread_pid, 0) != 0) {
-            thread_ids[current_pid] = 0;
-            return current_pid; // not running anymore
-        }
-        */
+        pthread_mutex_unlock(&pid_mtx);
+        // Keep pid_mtx released so ending commands can free their slots.
+        int cancellation;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
+        pthread_mutex_lock(&thread_completion_mutex);
+        while (!pidSlotIsFree())
+            pthread_cond_wait(&thread_completed, &thread_completion_mutex);
+        pthread_mutex_unlock(&thread_completion_mutex);
+        pthread_setcancelstate(cancellation, NULL);
+        pthread_mutex_lock(&pid_mtx);
     }
+}
+
+// Strict proxies do not participate in ordinary command registration or cwd restoration.
+void ios_storeWorkerThread(pid_t pid, pthread_t thread) {
+    atomic_store(&thread_ids[pid], thread);
+    if (!thread) notify_thread_completion();
 }
 
 void ios_storeThreadIdForPid(pid_t pid, pthread_t thread) {
@@ -641,7 +644,7 @@ void ios_releaseThread(pthread_t thread) {
         return;
     }
     // TODO: this is inefficient. Replace with NSMutableArray?
-    for (int p = 0; p < IOS_MAX_THREADS; p++) {
+    for (int p = 0; p < IOS_FIRST_WORKER_PID; p++) {
         if (thread_ids[p] == thread) {
             // fprintf(stderr, "Found Id %d\n", p);
             // Don't reset the environment; sometimes, commands try to change the environment while it is being erased.
@@ -660,7 +663,7 @@ void ios_releaseThread(pthread_t thread) {
 
 void ios_releaseBackgroundThread(pthread_t thread) {
     // Same as ios_releaseThread, but do not reset the directory.
-    for (int p = 0; p < IOS_MAX_THREADS; p++) {
+    for (int p = 0; p < IOS_FIRST_WORKER_PID; p++) {
         if (thread_ids[p] == thread) {
             // fprintf(stderr, "Found Id %d\n", p);
             ios_restoreParentPid(p);
@@ -673,6 +676,7 @@ void ios_releaseBackgroundThread(pthread_t thread) {
 }
 
 void ios_releaseBackgroundThreadId(pid_t pid) {
+    if (pid < 0 || pid >= IOS_FIRST_WORKER_PID) return;
     if (thread_ids[pid] != 0) {
         current_pid = previousPid[pid];
         thread_ids[pid] = 0;
@@ -681,6 +685,7 @@ void ios_releaseBackgroundThreadId(pid_t pid) {
 }
 
 void ios_releaseThreadId(pid_t pid) {
+    if (pid < 0 || pid >= IOS_FIRST_WORKER_PID) return;
     // Don't reset the environment; sometimes, commands try to change the environment while it is being erased.
     // resetEnvironment(pid);
     if (thread_ids[pid] != 0) {
@@ -702,11 +707,26 @@ pid_t ios_currentPid(void) {
 
 // Note to self: do not redefine getpid() unless you have a way to make it consistent even when a "process" starts a new thread.
 // 0MQ and asyncio rely on this.
-pid_t fork(void) { return ios_nextAvailablePid(); } // increases current_pid by 1.
-pid_t ios_fork(void) { return ios_nextAvailablePid(); } // increases current_pid by 1.
-pid_t vfork(void) { return ios_nextAvailablePid(); }
+pid_t fork(void) { return ios_nextAvailablePid(false); } // increases current_pid by 1.
+pid_t ios_fork(void) { return ios_nextAvailablePid(false); } // increases current_pid by 1.
+pid_t vfork(void) { return ios_nextAvailablePid(false); }
+pid_t ios_reserveWorkerPid(void) { return ios_nextAvailablePid(true); }
 
+static void unlockThreadCompletion(void *unused) {
+    (void)unused;
+    pthread_mutex_unlock(&thread_completion_mutex);
+}
 
+void ios_waitForThreadCompletion(pid_t pid) {
+    // ios_system detaches command threads, so pthread_join cannot wait for them.
+    // Include the allocated-but-not-started (-1) state and recheck under the
+    // notification mutex to avoid losing an exit between the check and wait.
+    pthread_mutex_lock(&thread_completion_mutex);
+    pthread_cleanup_push(unlockThreadCompletion, NULL);
+    while (atomic_load(&thread_ids[pid]) != 0)
+        pthread_cond_wait(&thread_completed, &thread_completion_mutex);
+    pthread_cleanup_pop(1);
+}
 
 // simple replacement of waitpid for swift programs
 // We use "optnone" to prevent optimization, otherwise the while loops never end.
@@ -724,45 +744,14 @@ __attribute__ ((optnone)) void ios_waitpid(pid_t pid) {
         return;
     }
     // New system: thread Id is store with pid:
-    if (pid < 0 || pid >= IOS_MAX_THREADS) return;
-    // ios_system detaches command threads, so pthread_join cannot wait for them.
-    // Include the allocated-but-not-started (-1) state and recheck under the
-    // notification mutex to avoid losing an exit between the check and wait.
-    pthread_mutex_lock(&thread_completion_mutex);
-    while (atomic_load(&thread_ids[pid]) != 0) {
-        pthread_cond_wait(&thread_completed, &thread_completion_mutex);
-    }
-    pthread_mutex_unlock(&thread_completion_mutex);
+    if (pid < 0 || pid >= IOS_PID_SLOTS) return;
+    ios_waitForThreadCompletion(pid);
     // fprintf(stderr, "Returning from ios_waitpid for %d \n", pid);
     return;
 }
 
-__attribute__ ((optnone)) pid_t waitpid(pid_t pid, int *stat_loc, int options) {
-    // pthread_join won't work,  because the thread might have been detached.
-    // (and you can't re-join a detached thread).
-    // -1 = the call waits for any child process (not good yet)
-    //  0 = the call waits for any child process in the process group of the caller
-    
-    if (options && WNOHANG) {
-        executeWebAssemblyCommandsInOrder(); // start executing webAssembly commands
-        // WNOHANG: just check that the process is still running:
-        pthread_t threadToWaitFor;
-        if ((pid == -1) || (pid == 0)) threadToWaitFor = ios_getLastThreadId();
-        else threadToWaitFor = ios_getThreadId(pid);
-        if (threadToWaitFor != 0) // the process is still running
-            return 0;
-        else {
-            if (stat_loc) *stat_loc = W_EXITCODE(wait_status(pid), 0);
-            fflush(thread_stdout);
-            fflush(thread_stderr);
-            return pid; // was "-1". See man page and https://github.com/holzschu/ios_system/issues/89
-        }
-    } else {
-        // Wait until the process is terminated:
-        ios_waitpid(pid);
-        if (stat_loc) *stat_loc = W_EXITCODE(wait_status(pid), 0);
-        return pid;
-    }
+pid_t waitpid(pid_t pid, int *stat_loc, int options) {
+    return ios_full_waitpid(pid, stat_loc, options);
 }
 
 // The previous function is designed to override the standard version of waitpid.
@@ -770,6 +759,11 @@ __attribute__ ((optnone)) pid_t waitpid(pid_t pid, int *stat_loc, int options) {
 // When that happens, we explicitly call this function (a copy of the previous one).
 // Also useful in Swift calls
 __attribute__ ((optnone)) pid_t ios_full_waitpid(pid_t pid, int *stat_loc, int options) {
+    if (pid >= IOS_FIRST_WORKER_PID && pid < IOS_PID_SLOTS) {
+        // The worker reports termination only, not job-control state changes.
+        // Keep accepting these waitpid options without claiming stop/continue support.
+        return ios_wait4(pid, stat_loc, options & ~(WUNTRACED | WCONTINUED), NULL, NULL);
+    }
     // pthread_join won't work,  because the thread might have been detached.
     // (and you can't re-join a detached thread).
     // -1 = the call waits for any child process (not good yet)

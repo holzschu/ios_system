@@ -7,7 +7,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Isolated worker processes inherit only stdin, stdout and stderr. */
+/* Isolated worker processes inherit only stdin, stdout and stderr.
+ * Admission returns EAGAIN when all worker PID slots are in use. This does
+ * not affect the separate legacy command PID allocator. */
 typedef struct { int source, target; } ios_spawn_action;
 typedef struct {
     ios_spawn_action *actions;
@@ -29,8 +31,14 @@ int ios_posix_spawn_with_secret_input(pid_t *, const char *, const ios_posix_spa
 /* The worker owns this stream; borrowers must not close it. */
 void ios_setSecretInput(FILE *);
 FILE *ios_getSecretInput(void);
-/* Wait for an ios_posix_spawn PID; options is 0 or WNOHANG. Returns PID, 0 while
- * running, or -1 with errno. Status uses waitpid encoding (ios_killpid with SIGINT, SIGTERM, SIGKILL, SIGHUP or SIGQUIT: exit 128 + signal; worker transport failure: exit 125).
+/* Reap an ios_posix_spawn PID; options is 0 or WNOHANG. Returns PID, 0 while
+ * running, or -1 with errno. Even after cancellation, the caller must reap the
+ * child to release its PID. For status without usage, waitpid and
+ * ios_full_waitpid also reap a positive worker PID. They accept WUNTRACED
+ * and WCONTINUED, but workers report termination only. ios_waitpid only
+ * blocks. Only one waiter may reap a child. Status uses waitpid
+ * encoding (ios_killpid with SIGINT, SIGTERM, SIGKILL, SIGHUP or SIGQUIT:
+ * exit 128 + signal; worker transport failure: exit 125).
  * Optional usage is the isolated worker's RUSAGE_SELF snapshot at command exit,
  * including process startup. availability is required when usage is requested;
  * zero means unavailable (including cancellation), never a measured zero. */
