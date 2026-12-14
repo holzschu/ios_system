@@ -1196,12 +1196,6 @@ static bool workerRequired(const char *name) {
         !strcmp(name, "sftp") || !strcmp(name, "ssh-keygen"));
 }
 
-static size_t fileSize(const char* fileName) {
-    NSDictionary* fileAttributes = [NSFileManager.defaultManager attributesOfItemAtPath: [NSString stringWithCString:fileName encoding:NSUTF8StringEncoding] error: nil];
-    return [fileAttributes fileSize];
-    // ios_log("Detected file size for %{public}@: %{public}lx", locationName, size);
-}
-
 // Heavy commands selected by the app must leave the extension before execution.
 // This policy never changes strict POSIX spawn admission or runs recursively in the host.
 static bool hostWanted(const char *name, const char* argument) {
@@ -1219,11 +1213,13 @@ static bool hostWanted(const char *name, const char* argument) {
                 // rg: 20.1 MB, runs but crash after a while
                 // ffmpeg: 18 MB, will use a lot of memory
                 // Let's put the threshold at 10 MB to be sure
-                if ((argument != NULL) && (fileSize(argument) < 10 * 1024 * 1024 )) {
+                // Keep the host fallback for unknown sizes and follow symlinks to the module.
+                struct stat sb;
+                if (argument && stat(argument, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size < 10 * 1024 * 1024) {
                     return false;
                 }
-                return true;
             }
+            return true;
         }
         entry = end;
     }
@@ -2970,7 +2966,8 @@ int ios_executable(const char* inputCmd) {
     // Take basename in case someone put a path before:
     NSArray* valuesFromDict = [commandList objectForKey: [NSString stringWithCString:basename(inputCmd) encoding:NSUTF8StringEncoding]];
     // we could dlopen() here, but that would defeat the purpose
-    if (valuesFromDict == nil) return 0;
+    // Dash also asks about host-only launchers after exhausting the worker PATH.
+    if (valuesFromDict == nil) return !strchr(inputCmd, '/') && hostWanted(inputCmd, NULL);
     else return 1;
 }
 
@@ -5197,6 +5194,7 @@ int ios_system(const char* inputCmd) {
         // - is argv[0] a command that refers to a file? (either absolute path, or in $PATH)
         //   if so, does it exist, does it have +x bit set, does it have #! python or #! lua on the first line?
         //   if yes to all, call the relevant interpreter. Works for hg, for example.
+        bool forwardScript = false;
         if (argv[0][0] == '\\') {
             // Just remove the \ at the beginning
             // There can be several versions of a command (e.g. ls as precompiled and ls written in Python)
@@ -5386,6 +5384,15 @@ int ios_system(const char* inputCmd) {
                                 }
                                 unsigned long numComponents = components.count;
                                 if (numComponents > 0) {
+                                    // Only preserve the host selection for installed launchers.
+                                    // A workspace script can have the same basename.
+                                    const char *home = ios_getenv("HOME");
+                                    if (home && hostWanted(locationName.lastPathComponent.UTF8String, NULL)) {
+                                        NSString *bin = [@(home) stringByAppendingPathComponent:@"Library/bin"];
+                                        NSString *resolved = locationName.stringByResolvingSymlinksInPath;
+                                        forwardScript = [resolved.stringByDeletingLastPathComponent isEqualToString:bin.stringByResolvingSymlinksInPath] &&
+                                            [resolved.lastPathComponent isEqualToString:locationName.lastPathComponent];
+                                    }
                                     // 2) insert all arguments at beginning of argument list:
                                     argc += numComponents;
                                     argv = (char **)realloc(argv, sizeof(char*) * (argc + 1));
@@ -5478,7 +5485,7 @@ int ios_system(const char* inputCmd) {
         // Decide once, after script and Wasm resolution but before loading a
         // framework into the worker. A worker's wasm alias uses WasmKit with
         // pane streams. The host's wasm entry uses the window's WebView.
-        if (hostWanted(argv[0], argc > 1 ? argv[1] : NULL)) {
+        if (hostWanted(argv[0], argc > 1 ? argv[1] : NULL) || (forwardScript && !workerRequired(argv[0]))) {
             params->hostCommand = [commandName isEqualToString:@"wasm"] &&
                 [commandStructure[1] isEqualToString:@"wasmkit"] ? "wasmkit" : argv[0];
             handle = RTLD_DEFAULT;

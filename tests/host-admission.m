@@ -13,14 +13,14 @@ int main(void) {
         if (!errors) return 2;
         ios_setStreams(stdin, stdout, errors);
         ios_setenv("ASHELL_WORKER_PID", "1", 1);
-        ios_setenv("ASHELL_HOST_COMMANDS", "wasm wasm3 wasmkit", 1);
+        ios_setenv("ASHELL_HOST_COMMANDS", "wasm wasm3 wasmkit python", 1);
         NSString *catalog = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         NSArray *entry = @[@"unavailable.framework/unavailable", @"wasmkit", @"", @"no"];
-        if (![@{@"wasm": entry, @"wasmkit": entry, @"pane-tool": entry} writeToFile:catalog atomically:YES]) return 2;
+        if (![@{@"wasm": entry, @"wasmkit": entry, @"python": entry, @"pane-tool": entry} writeToFile:catalog atomically:YES]) return 2;
         NSError *failure = addCommandList(catalog);
         [NSFileManager.defaultManager removeItemAtPath:catalog error:NULL];
         if (failure) return 2;
-        for (const char **name = (const char *[]){"wasm", "wasmkit", NULL}; *name; name++) {
+        for (const char **name = (const char *[]){"wasm", "wasmkit", "python", NULL}; *name; name++) {
             pid_t pid = ios_fork();
             ios_system(*name);
             int status;
@@ -42,6 +42,7 @@ int main(void) {
         dprintf(2, "%s", text);
         return strstr(text, "host execution required for wasm:") &&
             strstr(text, "host execution required for wasmkit:") &&
+            strstr(text, "host execution required for python:") &&
             strstr(text, "worker execution required for pane-tool:") && !strstr(text, "Failed loading") ? 0 : 1;
     }
 }
