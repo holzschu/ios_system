@@ -450,9 +450,10 @@ typedef struct _functionParameters {
     pthread_t ownedThread;
     bool ownedRunning, commandStarted, storeMainThread;
     pid_t pid;
-    bool workerEligible, asyncSpawn;
+    bool workerEligible, asyncSpawn, requiresPaneWorker, restorePaneInput;
     struct workerExec *replacement;
     char *registeredRootImage; // A typed root's identity is separate from argv[0].
+    const char *hostCommand; // Borrowed from argv or a literal until cleanup.
     bool returnedNormally;
     int cancellationSignal;
     pthread_t signalThread;
@@ -957,8 +958,8 @@ static void cleanup_function(void* parameters) {
     ios_cleanupBegin();
     // Specific to run multiple python3 interpreters:
     NSString* commandNameString = [NSString stringWithCString: commandName encoding:NSUTF8StringEncoding];
-    if (p->registeredRootImage) {
-        // An exact MAIN/SELF entry does not reserve a legacy interpreter slot.
+    if (p->registeredRootImage || p->hostCommand || p->requiresPaneWorker) {
+        // A relayed command or exact MAIN/SELF entry does not reserve a legacy interpreter slot.
     } else if (strncmp(commandName, "python", 6) == 0) {
         // It could be one of the multiple python3 interpreters
         PythonIsRunning[p->numInterpreter] = false;
@@ -1058,6 +1059,7 @@ static void cleanup_function(void* parameters) {
     } else {
         ios_log("Current thread %p lastthread %p pid: %d\n", pthread_self(), currentSession->lastThreadId, ios_currentPid());
     }
+    if (p->restorePaneInput) ios_stopInteractive();
     if (p->commandStarted && backgroundCommand) {
         // If it's a background command, call ios_releaseBackgroundThread:
         // NSLog(@"Releasing a backgroundCommand\n");
@@ -1408,7 +1410,7 @@ static ssize_t readSftpEscapeInput(int fd, char *buffer, size_t capacity, bool *
 }
 
 static bool runInWorker(functionParameters *p, int *status, admittedWorker *admitted) {
-    bool host = admitted == NULL && hostWanted(p->argv[0]);
+    bool host = admitted == NULL && p->hostCommand != NULL;
     int (*spawn)(const char *, const char *, unsigned, unsigned, const char *const *, int *, void **) = executionAPI("spawn", host);
     int (*spawn_ex)(const char *, const char *, unsigned, unsigned, const char *const *, workerPaneOptions *, int *, void **) = executionAPI("spawn_ex", host);
     int (*poll_job)(void *, int *) = executionAPI("poll", host);
@@ -1424,7 +1426,7 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
         for (int i = 0; i < p->argc; i++) {
             // Resolution already selected a registry command. Keep that selection in the worker
             // with the stock registry bypass, rather than searching the child's PATH again.
-            NSString *argument = [NSString stringWithUTF8String:p->argv[i]];
+            NSString *argument = [NSString stringWithUTF8String:(i == 0 && host ? p->hostCommand : p->argv[i])];
             if (i == 0 && !host) argument = [@"\\" stringByAppendingString:argument];
             [line appendFormat:@"%s'%@'", i ? " " : "", [argument stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
         }
@@ -1606,7 +1608,7 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
     if (run.state == 1) *status = run.status;
     else {
         int error = run.state < 0 ? -run.state : ETIMEDOUT;
-        fprintf(p->stderr, "worker connection failed: %s\n", strerror(error));
+        fprintf(p->stderr, "%s: %s connection failed: %s\n", p->argv[0], host ? "host" : "worker", strerror(error));
         fflush(p->stderr);
         *status = 125;
     }
@@ -1920,10 +1922,25 @@ static void* run_function(void* parameters) {
         p->ownedRunning = !cancelled;
         pthread_mutex_unlock(&ownedStreamsMutex);
         int retval = 130;
-        bool host = !p->registeredRootImage && hostWanted(commandName);
-        if (!cancelled && !((host || p->workerEligible) && runInWorker(p, &retval, NULL))) {
+        bool host = p->hostCommand != NULL;
+        // A terminal guest needs single keys on both sides of the pane relay.
+        // Restore the mode in cleanup even when admission fails or the command is cancelled.
+        if (!cancelled && !p->registeredRootImage && p->argc > 1 && (host || ios_getenv("ASHELL_IOS_SOCKET_INPUT")) &&
+            ios_getenv("TMUX_PANE") && ios_isatty(STDIN_FILENO) &&
+            (!strcmp(commandName, "wasm") || !strcmp(commandName, "wasmkit") || !strcmp(commandName, "wasm3"))) {
+            NSString *module = @(p->argv[1]).lastPathComponent;
+            if (([module isEqualToString:@"nnn"] || [module isEqualToString:@"nnn.wasm"] ||
+                 [module isEqualToString:@"nnn.wasm3"]) && !ios_storeInteractive()) {
+                p->restorePaneInput = true;
+                ios_startInteractive();
+            }
+        }
+        if (!cancelled && !((host || p->requiresPaneWorker || p->workerEligible) && runInWorker(p, &retval, NULL))) {
             if (host) {
                 fprintf(p->stderr, "host execution required for %s: %s\n", p->argv[0], strerror(errno));
+                retval = 125;
+            } else if (p->requiresPaneWorker) {
+                fprintf(p->stderr, "worker execution required for %s: %s\n", p->argv[0], strerror(errno));
                 retval = 125;
             } else if (p->workerEligible && workerRequired(p->argv[0])) {
                 fprintf(p->stderr, "worker spawn required for %s: %s\n", p->argv[0], strerror(errno));
@@ -5207,7 +5224,20 @@ int ios_system(const char* inputCmd) {
         NSArray* commandStructure = [commandList objectForKey: commandName];
         void* handle = NULL;
         bool isDash = [commandName isEqualToString:@"dash"];
-        if (commandStructure != nil) {
+        // Decide once, after script and Wasm resolution but before loading a
+        // framework into the worker. A worker's wasm alias uses WasmKit with
+        // pane streams. The host's wasm entry uses the window's WebView.
+        if (hostWanted(argv[0])) {
+            params->hostCommand = [commandName isEqualToString:@"wasm"] &&
+                [commandStructure[1] isEqualToString:@"wasmkit"] ? "wasmkit" : argv[0];
+            handle = RTLD_DEFAULT;
+        } else if (spawnedChild && commandStructure && ios_getenv("TMUX_PANE") &&
+                   ios_getenv("ASHELL_WORKER_PID") && workerWanted(argv[0]) && !workerRequired(argv[0])) {
+            // Only a pane shell's exec crosses this boundary. The receiving
+            // worker starts its root via ios_system, so it cannot redispatch it.
+            params->requiresPaneWorker = true;
+            handle = RTLD_DEFAULT;
+        } else if (commandStructure != nil) {
             NSString* libraryName = commandStructure[0];
             NSString* functionName = commandStructure[1];
             // Python, Perl and TeX can have multiple commands calling themselves:
@@ -5532,12 +5562,12 @@ int ios_system(const char* inputCmd) {
                 }
             }
         }
-        if (function == NULL) {
+        if (function == NULL && !params->hostCommand && !params->requiresPaneWorker) {
             function = &command_not_found;
             currentSession->global_errno = ENOENT;
             // function = dlsym(RTLD_SELF, "command_not_found");
         }
-        if (function) {
+        if (function || params->hostCommand || params->requiresPaneWorker) {
             // We run the function in a thread because there are several
             // points where we can exit from a shell function.
             // Commands call pthread_exit instead of exit
@@ -5599,7 +5629,7 @@ int ios_system(const char* inputCmd) {
             }
             const char* startingCommand = commandName.UTF8String;
             ios_log("Starting command: %{public}.*s%s, currentSession->isMainThread: %d", COMMAND_LOG_ARGS(startingCommand), currentSession->isMainThread);
-            if ([commandName isEqualToString:@"wasm"])
+            if (function && [commandName isEqualToString:@"wasm"])
                 params->webAssemblyOrder = startedPreparingWebAssemblyCommand();
             if (currentSession->isMainThread) {
                 params->storeRootThread = true;
