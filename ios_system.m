@@ -1171,9 +1171,15 @@ static bool workerRequired(const char *name) {
         !strcmp(name, "sftp") || !strcmp(name, "ssh-keygen"));
 }
 
+static size_t fileSize(const char* fileName) {
+    NSDictionary* fileAttributes = [NSFileManager.defaultManager attributesOfItemAtPath: [NSString stringWithCString:fileName encoding:NSUTF8StringEncoding] error: nil];
+    return [fileAttributes fileSize];
+    // ios_log("Detected file size for %{public}@: %{public}lx", locationName, size);
+}
+
 // Heavy commands selected by the app must leave the extension before execution.
 // This policy never changes strict POSIX spawn admission or runs recursively in the host.
-static bool hostWanted(const char *name) {
+static bool hostWanted(const char *name, const char* argument) {
     if (ios_getenv("ASHELL_WORKER_PID") == NULL || name == NULL || workerRequired(name)) return false;
     const char *list = ios_getenv("ASHELL_HOST_COMMANDS");
     if (list == NULL) return false;
@@ -1182,7 +1188,18 @@ static bool hostWanted(const char *name) {
         while (*entry == ' ') entry++;
         const char *end = entry;
         while (*end && *end != ' ') end++;
-        if ((size_t)(end - entry) == length && strncmp(entry, name, length) == 0) return true;
+        if ((size_t)(end - entry) == length && strncmp(entry, name, length) == 0) {
+            if ((strcmp(name, "wasm") == 0) || (strcmp(name, "wasm3") == 0) || (strcmp(name, "wasmkit") == 0)) {
+                // small WebAssembly files run in worker, large WebAssembly files run in host.
+                // rg: 20.1 MB, runs but crash after a while
+                // ffmpeg: 18 MB, will use a lot of memory
+                // Let's put the threshold at 10 MB to be sure
+                if (fileSize(argument) < 10 * 1024 * 1024 ) {
+                    return false;
+                }
+                return true;
+            }
+        }
         entry = end;
     }
     return false;
@@ -5226,7 +5243,7 @@ int ios_system(const char* inputCmd) {
         // Decide once, after script and Wasm resolution but before loading a
         // framework into the worker. A worker's wasm alias uses WasmKit with
         // pane streams. The host's wasm entry uses the window's WebView.
-        if (hostWanted(argv[0])) {
+        if (hostWanted(argv[0], argv[1])) {
             params->hostCommand = [commandName isEqualToString:@"wasm"] &&
                 [commandStructure[1] isEqualToString:@"wasmkit"] ? "wasmkit" : argv[0];
             handle = RTLD_DEFAULT;
