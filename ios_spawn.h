@@ -42,6 +42,14 @@ int ios_check_registered_worker_image(const char *image);
 int ios_start_registered_worker_root(const char *image, char *const argv[]);
 /* True on the typed root command thread, not on its launcher or children. */
 bool ios_is_registered_worker_root(void);
+/* Stage one exact MAIN/SELF or bundled framework image on the registered root.
+ * The engine must unwind and return immediately after success. The replacement
+ * then runs on this thread under the existing PID. All inputs are copied or
+ * duplicated. As with the original root, commands borrow thread_stdin,
+ * thread_stdout and thread_stderr. They must not fclose them or close their
+ * descriptors. Returns an errno value, leaving the command intact on refusal. */
+int ios_stage_registered_worker_exec(const char *image, char *const argv[], char *const envp[],
+                                     const int streams[3], int directory);
 /* Start a registered image in another isolated worker, without shell or host
  * fallback. argv is data; image is an exact registry key. On success *pid is
  * the allocated worker PID and the caller must reap it. On error *pid is
