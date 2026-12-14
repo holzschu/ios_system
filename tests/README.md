@@ -4,6 +4,20 @@
 
 Build and run using the framework and Simulator commands below. Compile the fixture with both `-I .` and `-I ios_system`, add `-fobjc-arc -Wl,-export_dynamic`, and substitute `tests/worker-process-control.m` for `tests/window-size.m`. Use the same executable with each framework. The base exits 3 with `missing native process or foreground entry point`. The candidate exits 0 and prints `PASS: native process dispatch, Darwin fallback and session foreground publication`.
 
+# Logical terminal and foreground resize
+
+`logical-terminal.m` uses a socket pair and supplies the embedding app's terminal callback. It checks termios and foreground groups through both libc and `ioctl`, duplex `/dev/tty` duplication, refusal of `O_NONBLOCK`, and `TIOCGWINSZ`. An unrelated pipe must still report `ENOTTY`. The base exits 5 with `logical socket did not expose terminal attributes`; the candidate exits 0. This exercises the native ABI, not the app's descriptor authentication.
+
+`foreground-resize.m` runs a registered outer command that stays in the legacy thread slots while its nested command publishes its own foreground PID. The nested command reports `SIGWINCH` through a pipe. The base exits 3; the candidate exits 0 with `PASS: foreground nested command received SIGWINCH`.
+
+Build and launch the fixtures like `worker-process-control.m`, using a separate check directory for each. For the resize test, create the following registry beside its executable before launching:
+
+```sh
+plutil -create xml1 commandDictionary.plist
+plutil -insert resize-outer -json '["MAIN","resize_outer_main","","none"]' commandDictionary.plist
+plutil -insert resize-child -json '["MAIN","resize_child_main","","none"]' commandDictionary.plist
+```
+
 # Session window size
 
 `window-size.m` calls the public session APIs against the real ios_system framework. It checks independent sessions, reading from a thread without session TLS, resize, closed and unknown sessions, invalid arguments and unchanged outputs on errors.
