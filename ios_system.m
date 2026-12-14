@@ -450,8 +450,10 @@ typedef struct _functionParameters {
     pthread_t ownedThread;
     bool ownedRunning, commandStarted, storeMainThread;
     pid_t pid;
-    bool workerEligible, asyncSpawn;
+    bool workerEligible, asyncSpawn, requiresPaneWorker, restorePaneInput;
+    struct workerExec *replacement;
     char *registeredRootImage; // A typed root's identity is separate from argv[0].
+    const char *hostCommand; // Borrowed from argv or a literal until cleanup.
     bool returnedNormally;
     int cancellationSignal;
     pthread_t signalThread;
@@ -481,10 +483,12 @@ extern void ios_waitForThreadCompletion(pid_t pid);
 
 // pid of the command running on this thread, so exit() can record its status too.
 static __thread pid_t commandPid = -1;
-static __thread bool registeredWorkerRoot;
+static __thread functionParameters *registeredWorkerRoot;
+static void freeWorkerExec(struct workerExec *);
+static int runWorkerExec(functionParameters *);
 
 bool ios_is_registered_worker_root(void) {
-    return registeredWorkerRoot;
+    return registeredWorkerRoot != NULL;
 }
 
 // Allocation owns adapter state, including slots claimed without ios_system.
@@ -850,6 +854,13 @@ static void cleanup_function(void* parameters) {
         }
         currentSession->activePager = FALSE;
     }
+    if (p->registeredRootImage && p->replacement) {
+        registeredWorkerRoot = NULL;
+        thread_stdin = p->stdin;
+        thread_stdout = p->stdout;
+        thread_stderr = p->stderr;
+        freeWorkerExec(p->replacement);
+    }
     if (p->commandStarted) {
         fcntl(fileno(thread_stdin), F_SETNOSIGPIPE);
         fcntl(fileno(thread_stdout), F_SETNOSIGPIPE);
@@ -947,8 +958,8 @@ static void cleanup_function(void* parameters) {
     ios_cleanupBegin();
     // Specific to run multiple python3 interpreters:
     NSString* commandNameString = [NSString stringWithCString: commandName encoding:NSUTF8StringEncoding];
-    if (p->registeredRootImage) {
-        // An exact MAIN/SELF entry does not reserve a legacy interpreter slot.
+    if (p->registeredRootImage || p->hostCommand || p->requiresPaneWorker) {
+        // A relayed command or exact MAIN/SELF entry does not reserve a legacy interpreter slot.
     } else if (strncmp(commandName, "python", 6) == 0) {
         // It could be one of the multiple python3 interpreters
         PythonIsRunning[p->numInterpreter] = false;
@@ -1048,6 +1059,7 @@ static void cleanup_function(void* parameters) {
     } else {
         ios_log("Current thread %p lastthread %p pid: %d\n", pthread_self(), currentSession->lastThreadId, ios_currentPid());
     }
+    if (p->restorePaneInput) ios_stopInteractive();
     if (p->commandStarted && backgroundCommand) {
         // If it's a background command, call ios_releaseBackgroundThread:
         // NSLog(@"Releasing a backgroundCommand\n");
@@ -1398,7 +1410,7 @@ static ssize_t readSftpEscapeInput(int fd, char *buffer, size_t capacity, bool *
 }
 
 static bool runInWorker(functionParameters *p, int *status, admittedWorker *admitted) {
-    bool host = admitted == NULL && hostWanted(p->argv[0]);
+    bool host = admitted == NULL && p->hostCommand != NULL;
     int (*spawn)(const char *, const char *, unsigned, unsigned, const char *const *, int *, void **) = executionAPI("spawn", host);
     int (*spawn_ex)(const char *, const char *, unsigned, unsigned, const char *const *, workerPaneOptions *, int *, void **) = executionAPI("spawn_ex", host);
     int (*poll_job)(void *, int *) = executionAPI("poll", host);
@@ -1414,7 +1426,7 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
         for (int i = 0; i < p->argc; i++) {
             // Resolution already selected a registry command. Keep that selection in the worker
             // with the stock registry bypass, rather than searching the child's PATH again.
-            NSString *argument = [NSString stringWithUTF8String:p->argv[i]];
+            NSString *argument = [NSString stringWithUTF8String:(i == 0 && host ? p->hostCommand : p->argv[i])];
             if (i == 0 && !host) argument = [@"\\" stringByAppendingString:argument];
             [line appendFormat:@"%s'%@'", i ? " " : "", [argument stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
         }
@@ -1596,7 +1608,7 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
     if (run.state == 1) *status = run.status;
     else {
         int error = run.state < 0 ? -run.state : ETIMEDOUT;
-        fprintf(p->stderr, "worker connection failed: %s\n", strerror(error));
+        fprintf(p->stderr, "%s: %s connection failed: %s\n", p->argv[0], host ? "host" : "worker", strerror(error));
         fflush(p->stderr);
         *status = 125;
     }
@@ -1827,7 +1839,7 @@ static void* run_function(void* parameters) {
     currentWebAssemblyCommandOrder = p->webAssemblyOrder;
     p->commandStarted = true;
     commandPid = p->pid;
-    registeredWorkerRoot = p->registeredRootImage != NULL;
+    registeredWorkerRoot = p->registeredRootImage ? p : NULL;
     currentOwnedStreams = p->ownedStreams;
     ios_log("Storing thread_id: %p pid: %d isPipeOut: %x isPipeErr: %x stdin %d stdout %d stderr %d command= %{public}.*s%s\n", pthread_self(), ios_currentPid(), p->isPipeOut, p->isPipeErr,
           (p->stdin == nil) ? -1 : fileno(p->stdin),
@@ -1910,15 +1922,33 @@ static void* run_function(void* parameters) {
         p->ownedRunning = !cancelled;
         pthread_mutex_unlock(&ownedStreamsMutex);
         int retval = 130;
-        bool host = !p->registeredRootImage && hostWanted(commandName);
-        if (!cancelled && !((host || p->workerEligible) && runInWorker(p, &retval, NULL))) {
+        bool host = p->hostCommand != NULL;
+        // A terminal guest needs single keys on both sides of the pane relay.
+        // Restore the mode in cleanup even when admission fails or the command is cancelled.
+        if (!cancelled && !p->registeredRootImage && p->argc > 1 && (host || ios_getenv("ASHELL_IOS_SOCKET_INPUT")) &&
+            ios_getenv("TMUX_PANE") && ios_isatty(STDIN_FILENO) &&
+            (!strcmp(commandName, "wasm") || !strcmp(commandName, "wasmkit") || !strcmp(commandName, "wasm3"))) {
+            NSString *module = @(p->argv[1]).lastPathComponent;
+            if (([module isEqualToString:@"nnn"] || [module isEqualToString:@"nnn.wasm"] ||
+                 [module isEqualToString:@"nnn.wasm3"]) && !ios_storeInteractive()) {
+                p->restorePaneInput = true;
+                ios_startInteractive();
+            }
+        }
+        if (!cancelled && !((host || p->requiresPaneWorker || p->workerEligible) && runInWorker(p, &retval, NULL))) {
             if (host) {
                 fprintf(p->stderr, "host execution required for %s: %s\n", p->argv[0], strerror(errno));
+                retval = 125;
+            } else if (p->requiresPaneWorker) {
+                fprintf(p->stderr, "worker execution required for %s: %s\n", p->argv[0], strerror(errno));
                 retval = 125;
             } else if (p->workerEligible && workerRequired(p->argv[0])) {
                 fprintf(p->stderr, "worker spawn required for %s: %s\n", p->argv[0], strerror(errno));
                 retval = 127;
-            } else retval = p->function(p->argc, p->argv);
+            } else {
+                retval = p->function(p->argc, p->argv);
+                if (p->registeredRootImage && p->replacement) retval = runWorkerExec(p);
+            }
         }
         p->returnedNormally = true;
         ios_storeCommandStatus(retval);
@@ -4203,6 +4233,167 @@ static int resolveRegisteredWorkerImage(const char *image, int (**entrypoint)(in
     return 0;
 }
 
+typedef struct workerExec {
+    int (*entry)(int, char **);
+    void *handle;
+    int argc, envc, directory;
+    char *image, **argv, **original, **env;
+    FILE *streams[3];
+    void *registration;
+    bool dispatched;
+} workerExec;
+
+static void freeWorkerExec(workerExec *next) {
+    if (!next) return;
+    ashell_unregister_owned_streams(&next->registration);
+    for (int i = 0; i < 3; i++) {
+        FILE *stream = next->streams[i];
+        if (!stream) continue;
+        // A pipe reader can leave with output still buffered. Darwin shares
+        // F_SETNOSIGPIPE with aliases, so restore it immediately after flushing.
+        int fd = fileno(stream);
+        if (i && next->dispatched && fcntl(fd, F_GETNOSIGPIPE) == 0 &&
+            fcntl(fd, F_SETNOSIGPIPE, 1) == 0) {
+            if (fflush(stream)) fpurge(stream);
+            fcntl(fd, F_SETNOSIGPIPE, 0);
+        }
+        fclose(stream);
+    }
+    if (next->directory >= 0) close(next->directory);
+    if (next->handle) dlclose(next->handle);
+    for (int i = 0; i < next->argc; i++) free(next->original[i]);
+    for (int i = 0; i < next->envc; i++) free(next->env[i]);
+    free(next->env);
+    free(next->original);
+    free(next->argv);
+    free(next->image);
+    free(next);
+}
+
+static int copyExecVector(char *const input[], char ***output, int *count) {
+    int length = 0;
+    while (input[length]) {
+        if (length == INT_MAX - 1) return E2BIG;
+        length++;
+    }
+    *output = calloc((size_t)length + 1, sizeof(char *));
+    if (!*output) return ENOMEM;
+    while (*count < length) {
+        char *value = strdup(input[*count]);
+        if (!value) return ENOMEM;
+        (*output)[(*count)++] = value;
+    }
+    return 0;
+}
+
+// Only the packaged catalog may introduce a framework at exec. The mutable
+// registry can disable or replace a command but cannot supply a loader path.
+static int loadWorkerReplacement(const char *image, workerExec *next) {
+    NSString *key = @(image);
+    NSURL *url = [NSBundle.mainBundle URLForResource:@"commandDictionary" withExtension:@"plist"];
+    if (!url) return ENOTSUP;
+    NSDictionary *catalog = [NSDictionary dictionaryWithContentsOfURL:url error:NULL];
+    NSArray *record = catalog[key];
+    if (![record isKindOfClass:NSArray.class] || record.count != 4 ||
+        ![record isEqual:commandList[key]] || ![record[0] isKindOfClass:NSString.class] ||
+        ![record[1] isKindOfClass:NSString.class]) return ENOTSUP;
+    NSString *library = record[0], *symbol = record[1];
+    NSString *name = library.lastPathComponent;
+    if (!name.length || !symbol.length || [name isEqualToString:@"."] || [name isEqualToString:@".."] ||
+        ![library isEqualToString:[NSString stringWithFormat:@"@rpath/%@.framework/%@", name, name]]) return ENOTSUP;
+    next->handle = dlopen(library.UTF8String, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+    if (!next->handle) return ENOEXEC;
+    next->entry = dlsym(next->handle, symbol.UTF8String);
+    return next->entry ? 0 : ENOEXEC;
+}
+
+int ios_stage_registered_worker_exec(const char *image, char *const argv[], char *const envp[],
+                                     const int streams[3], int directory) {
+    functionParameters *root = registeredWorkerRoot;
+    if (!root || commandPid != root->pid) return ESRCH;
+    if (root->replacement) return EBUSY;
+    if (!argv || !argv[0] || !envp || !streams) return EINVAL;
+    int (*entry)(int, char **) = NULL;
+    void *handle;
+    int error = resolveRegisteredWorkerImage(image, &entry, &handle);
+    if (error != 0 && error != ENOTSUP) return error;
+    error = 0;
+    if (strlen(image) >= NAME_MAX) return ENAMETOOLONG;
+    struct stat info;
+    if (fstat(directory, &info)) return errno;
+    if (!S_ISDIR(info.st_mode)) return ENOTDIR;
+    char path[MAXPATHLEN];
+    if (fcntl(directory, F_GETPATH, path) < 0) return errno;
+    if (!__allowed_cd_to_path(@(path))) return EACCES;
+    // Validate all sources before a duplicate can reuse a missing number.
+    for (int i = 0; i < 3; i++) if (fcntl(streams[i], F_GETFD) < 0) return errno;
+    workerExec *next = calloc(1, sizeof(*next));
+    if (!next) return ENOMEM;
+    next->entry = entry;
+    next->directory = fcntl(directory, F_DUPFD_CLOEXEC, 0);
+    if (next->directory < 0) error = errno;
+    if (!error && !(next->image = strdup(image))) error = ENOMEM;
+    if (!error) error = copyExecVector(argv, &next->original, &next->argc);
+    if (!error) error = copyExecVector(envp, &next->env, &next->envc);
+    if (!error) {
+        size_t bytes = ((size_t)next->argc + 1) * sizeof(char *);
+        next->argv = malloc(bytes);
+        if (!next->argv) error = ENOMEM;
+        else memcpy(next->argv, next->original, bytes);
+    }
+    for (int i = 0; !error && i < 3; i++) {
+        int fd = fcntl(streams[i], F_DUPFD_CLOEXEC, 0);
+        if (fd < 0) { error = errno; break; }
+        next->streams[i] = fdopen(fd, i == 0 ? "r" : "w");
+        if (!next->streams[i]) { error = errno; close(fd); }
+    }
+    // A nested command must borrow these streams just as it borrows the
+    // original worker streams. Its cleanup must not close the replacement's FILEs.
+    if (!error) error = ashell_register_owned_streams(next->streams[0], next->streams[1],
+                                                      next->streams[2], &next->registration);
+    if (!error) {
+        // Framework initializers run synchronously inside dlopen. Reserve the
+        // slot before they can attempt a second exec on this root.
+        root->replacement = next;
+        if (!entry) error = loadWorkerReplacement(image, next);
+        if (error) root->replacement = NULL;
+    }
+    if (error) freeWorkerExec(next);
+    return error;
+}
+
+extern void ios_adoptExecEnvironment(pid_t pid, char **variables, int count);
+static int runWorkerExec(functionParameters *root) {
+    workerExec *next = root->replacement;
+    if (ios_currentPid() != root->pid || ios_fchdir(next->directory)) return 126;
+    pthread_mutex_lock(&pid_mtx);
+    if (ios_currentPid() != root->pid) {
+        pthread_mutex_unlock(&pid_mtx);
+        return 126;
+    }
+    ios_adoptExecEnvironment(root->pid, next->env, next->envc);
+    next->env = NULL;
+    next->envc = 0;
+    pthread_mutex_unlock(&pid_mtx);
+    if (next->handle) {
+        // The root started in MAIN/SELF. Let ordinary cleanup restore the
+        // replacement's signal handlers before releasing its framework.
+        pthread_mutex_lock(&commandSignalMutex);
+        root->dlHandle = next->handle;
+        root->function = next->entry;
+        next->handle = NULL;
+        pthread_mutex_unlock(&commandSignalMutex);
+    }
+    strlcpy(currentSession->commandName[0], next->image, NAME_MAX);
+    thread_stdin = next->streams[0];
+    thread_stdout = next->streams[1];
+    thread_stderr = next->streams[2];
+    ios_getoptReset();
+    __db_getopt_reset = 1;
+    next->dispatched = true;
+    return next->entry(next->argc, next->argv);
+}
+
 int ios_check_registered_worker_image(const char *image) {
     int (*entrypoint)(int, char **);
     void *handle;
@@ -5032,7 +5223,20 @@ int ios_system(const char* inputCmd) {
         NSArray* commandStructure = [commandList objectForKey: commandName];
         void* handle = NULL;
         bool isDash = [commandName isEqualToString:@"dash"];
-        if (commandStructure != nil) {
+        // Decide once, after script and Wasm resolution but before loading a
+        // framework into the worker. A worker's wasm alias uses WasmKit with
+        // pane streams. The host's wasm entry uses the window's WebView.
+        if (hostWanted(argv[0])) {
+            params->hostCommand = [commandName isEqualToString:@"wasm"] &&
+                [commandStructure[1] isEqualToString:@"wasmkit"] ? "wasmkit" : argv[0];
+            handle = RTLD_DEFAULT;
+        } else if (spawnedChild && commandStructure && ios_getenv("TMUX_PANE") &&
+                   ios_getenv("ASHELL_WORKER_PID") && workerWanted(argv[0]) && !workerRequired(argv[0])) {
+            // Only a pane shell's exec crosses this boundary. The receiving
+            // worker starts its root via ios_system, so it cannot redispatch it.
+            params->requiresPaneWorker = true;
+            handle = RTLD_DEFAULT;
+        } else if (commandStructure != nil) {
             NSString* libraryName = commandStructure[0];
             NSString* functionName = commandStructure[1];
             // Python, Perl and TeX can have multiple commands calling themselves:
@@ -5357,12 +5561,12 @@ int ios_system(const char* inputCmd) {
                 }
             }
         }
-        if (function == NULL) {
+        if (function == NULL && !params->hostCommand && !params->requiresPaneWorker) {
             function = &command_not_found;
             currentSession->global_errno = ENOENT;
             // function = dlsym(RTLD_SELF, "command_not_found");
         }
-        if (function) {
+        if (function || params->hostCommand || params->requiresPaneWorker) {
             // We run the function in a thread because there are several
             // points where we can exit from a shell function.
             // Commands call pthread_exit instead of exit
@@ -5424,7 +5628,7 @@ int ios_system(const char* inputCmd) {
             }
             const char* startingCommand = commandName.UTF8String;
             ios_log("Starting command: %{public}.*s%s, currentSession->isMainThread: %d", COMMAND_LOG_ARGS(startingCommand), currentSession->isMainThread);
-            if ([commandName isEqualToString:@"wasm"])
+            if (function && [commandName isEqualToString:@"wasm"])
                 params->webAssemblyOrder = startedPreparingWebAssemblyCommand();
             if (currentSession->isMainThread) {
                 params->storeRootThread = true;

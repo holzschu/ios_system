@@ -619,6 +619,14 @@ void resetEnvironment(pid_t pid) {
     }
 }
 
+// The registered worker owns the running PID and holds pid_mtx. The incoming
+// vector was copied at admission, so committing cannot run out of memory.
+void ios_adoptExecEnvironment(pid_t pid, char **variables, int count) {
+    resetEnvironment(pid);
+    environment[pid] = variables;
+    numVariablesSet[pid] = count;
+}
+
 // Used by "env -i": clear all environment variables, but don't clear the environment itself
 void clearEnvironment(pid_t pid) {
     if (environment[pid] != NULL) {

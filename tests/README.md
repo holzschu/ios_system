@@ -255,6 +255,8 @@ Build/register it as a command framework with `-Dmain=spawn_context_main`, Found
 
 Build and run the executable as for `window-size.m` above, using `-fobjc-arc -I . -Wl,-export_dynamic`. Use `registered-worker-image.m` as the input and put an empty `commandDictionary.plist` next to the executable (`plutil -create xml1`). Run the same binary against the prior framework for an absent-API exit 66, then against the candidate for `registered worker image lookup and launch: PASS` and exit 0.
 
+Use the same build command with `registered-worker-exec.m` to test replacement on that thread. The fixture checks that a missing name or invalid stream leaves the current image intact. On success, the old entry returns before the new one runs. The new entry observes the original PID and thread, literal arguments, a fresh environment and the retained directory. The caller must receive exit status 17 and see the redirected stream close. The fixture prints `registered worker exec: PASS` on success.
+
 # Spawned PID ownership
 
 `spawn-pid-reuse.m` lets a real Dash worker exit 7, then rotates the public PID allocator before calling `ios_wait4`. The worker PID must not be allocated again until the waiter reads its exit status; a second wait must fail with `ECHILD`. The pre-fix runtime reports `unreaped worker PID: FAIL` with `reused=1` and `waited=-1`. After reaping, the test recycles the PID, registers an ordinary thread and sends SIGINT through `ios_killpid`. The signal handler must run without cancelling the ordinary thread. The thread explicitly unblocks SIGINT because the host may pass a blocked mask.
@@ -444,3 +446,9 @@ xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/command-sniff/command-sniff" s
 ```
 
 It exits 0 when only the 4-byte `\0asm` file reaches the `wasm` command. Files under 4 bytes never reach detection because `isRealCommand` requires a 4-byte read. The two scripts run first, so their interpreter lookup in `beforeScriptCommandName` is checked before `ios_system` sees the same files by name. If a detection site reads the signature as a 3-character substring of the decoded text, `script` (in `beforeScriptCommandName`) or `nulcut` (in `ios_system`) ends the process with `NSInvalidArgumentException: Range {1, 3} out of bounds; string length 2`. With a byte-length check alone, `utf8script` ends it with `string length 3`, because the 4 bytes of `\0éa` decode to 3 characters.
+
+# Host admission
+
+Build `host-admission.m` as a standalone consumer linked to Foundation and ios_system with the matching command dictionary next to the executable. Run it without a host broker. The worker uses a catalogue whose interpreter framework is absent. Both the alias and the explicit interpreter must report that host execution is required and return 125. A registered command selected for a separate tmux worker must also return 125 when the worker broker is absent. The probe checks for the admission diagnostics and rejects a "Failed loading" message. It exits 0 on success and has a five-second alarm.
+
+Build `pane-relay.m` the same way, adding `-Wl,-export_dynamic` so ios_system can find its broker callbacks. The host accepts a forwarded `wasmkit` command and returns 17. The worker accepts `pane-tool`, closes its socket and reports a broken connection. The test expects status 125, a diagnostic naming the command and a successful subsequent host command. It also checks that accepting or refusing `nnn.wasm` leaves the original terminal mode intact. The test exits 0 on success and has a ten-second alarm.
