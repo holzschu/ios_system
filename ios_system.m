@@ -1194,7 +1194,7 @@ static bool hostWanted(const char *name, const char* argument) {
                 // rg: 20.1 MB, runs but crash after a while
                 // ffmpeg: 18 MB, will use a lot of memory
                 // Let's put the threshold at 10 MB to be sure
-                if (fileSize(argument) < 10 * 1024 * 1024 ) {
+                if ((argument != NULL) && (fileSize(argument) < 10 * 1024 * 1024 )) {
                     return false;
                 }
                 return true;
@@ -5243,7 +5243,7 @@ int ios_system(const char* inputCmd) {
         // Decide once, after script and Wasm resolution but before loading a
         // framework into the worker. A worker's wasm alias uses WasmKit with
         // pane streams. The host's wasm entry uses the window's WebView.
-        if (hostWanted(argv[0], argv[1])) {
+        if (hostWanted(argv[0], argc > 1 ? argv[1] : NULL)) {
             params->hostCommand = [commandName isEqualToString:@"wasm"] &&
                 [commandStructure[1] isEqualToString:@"wasmkit"] ? "wasmkit" : argv[0];
             handle = RTLD_DEFAULT;
