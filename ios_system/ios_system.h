@@ -58,6 +58,9 @@ extern char * ios_getenv(const char *name);
 extern int ios_setenv(const char* variableName, const char* value, int overwrite);
 int ios_unsetenv(const char* variableName);
 extern char** environmentVariables(pid_t pid);
+// Borrow the ordinary command environment until mutation or exit.
+// Unregistered callers and worker tokens use the current PID as before.
+extern char **ios_commandEnvironment(void);
 extern NSArray* environmentAsArray(void);
 extern void storeEnvironment(char* envp[]);
 extern pid_t ios_fork(void);

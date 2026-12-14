@@ -2064,6 +2064,12 @@ static void* run_function(void* parameters) {
           (p->stdin == nil) ? -1 : fileno(p->stdin),
           (p->stdout == nil) ? -1 : fileno(p->stdout),
           (p->stderr == nil) ? -1 : fileno(p->stderr), COMMAND_LOG_ARGS(p->argv[0]));
+    // Read the pane flags before releasing the PID reservation. A sibling can
+    // start replacing the global environment as soon as its fork returns.
+    bool paneInput = !p->registeredRootImage && p->argc > 1 &&
+        (!strcmp(p->argv[0], "wasm") || !strcmp(p->argv[0], "wasmkit") || !strcmp(p->argv[0], "wasm3")) &&
+        (p->hostCommand || ios_getenv("ASHELL_IOS_SOCKET_INPUT")) && ios_getenv("TMUX_PANE");
+
     if (!p->registeredRootImage) ios_storeThreadId(pthread_self());
     if (p->storeRootThread && (p->session != NULL)) {
         ios_log("Storing thread_id: %p as root_thread\n", pthread_self());
@@ -2144,9 +2150,7 @@ static void* run_function(void* parameters) {
         bool host = p->hostCommand != NULL;
         // A terminal guest needs single keys on both sides of the pane relay.
         // Restore the mode in cleanup even when admission fails or the command is cancelled.
-        if (!cancelled && !p->registeredRootImage && p->argc > 1 && (host || ios_getenv("ASHELL_IOS_SOCKET_INPUT")) &&
-            ios_getenv("TMUX_PANE") && ios_isatty(STDIN_FILENO) &&
-            (!strcmp(commandName, "wasm") || !strcmp(commandName, "wasmkit") || !strcmp(commandName, "wasm3"))) {
+        if (!cancelled && paneInput && ios_isatty(STDIN_FILENO)) {
             NSString *module = @(p->argv[1]).lastPathComponent;
             if (([module isEqualToString:@"nnn"] || [module isEqualToString:@"nnn.wasm"] ||
                  [module isEqualToString:@"nnn.wasm3"]) && !ios_storeInteractive()) {
@@ -3618,6 +3622,13 @@ int ios_execve(const char *path, char* const argv[], char* envp[]) {
 }
 
 extern char** environmentVariables(pid_t pid);
+char **ios_commandEnvironment(void) {
+    // A sibling in the same pipeline can already be preparing its exec environment.
+    // Spawned worker tokens have no entry in the ordinary environment table.
+    if (commandPid >= 0 && commandPid < IOS_FIRST_WORKER_PID) return environmentVariables(commandPid);
+    return environmentVariables(ios_currentPid());
+}
+
 NSArray* environmentAsArray(void) {
     char** env_pid = environmentVariables(ios_currentPid());
     NSMutableArray<NSString*> *dictionary = [[NSMutableArray alloc]init];
