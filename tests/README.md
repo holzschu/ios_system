@@ -1,3 +1,9 @@
+# Native worker process dispatch
+
+`worker-process-control.m` is an embedding fixture for the native process ABI. It checks Darwin fallback without a worker, logical PID lookup and errno with a worker, rejection of logical group 1 without sending a broadcast request, and foreground publication across two sessions. It supplies only the embedding app's worker callback and pane PID mirror; it does not launch an extension worker.
+
+Build and run using the framework and Simulator commands below. Compile the fixture with both `-I .` and `-I ios_system`, add `-fobjc-arc -Wl,-export_dynamic`, and substitute `tests/worker-process-control.m` for `tests/window-size.m`. Use the same executable with each framework. The base exits 3 with `missing native process or foreground entry point`. The candidate exits 0 and prints `PASS: native process dispatch, Darwin fallback and session foreground publication`.
+
 # Session window size
 
 `window-size.m` calls the public session APIs against the real ios_system framework. It checks independent sessions, reading from a thread without session TLS, resize, closed and unknown sessions, invalid arguments and unchanged outputs on errors.
