@@ -451,6 +451,7 @@ typedef struct _functionParameters {
     bool ownedRunning, commandStarted, storeMainThread;
     pid_t pid;
     bool workerEligible, asyncSpawn, requiresPaneWorker, restorePaneInput;
+    struct workerExec *replacement;
     char *registeredRootImage; // A typed root's identity is separate from argv[0].
     const char *hostCommand; // Borrowed from argv or a literal until cleanup.
     bool returnedNormally;
@@ -482,10 +483,12 @@ extern void ios_waitForThreadCompletion(pid_t pid);
 
 // pid of the command running on this thread, so exit() can record its status too.
 static __thread pid_t commandPid = -1;
-static __thread bool registeredWorkerRoot;
+static __thread functionParameters *registeredWorkerRoot;
+static void freeWorkerExec(struct workerExec *);
+static int runWorkerExec(functionParameters *);
 
 bool ios_is_registered_worker_root(void) {
-    return registeredWorkerRoot;
+    return registeredWorkerRoot != NULL;
 }
 
 // Allocation owns adapter state, including slots claimed without ios_system.
@@ -850,6 +853,13 @@ static void cleanup_function(void* parameters) {
             }
         }
         currentSession->activePager = FALSE;
+    }
+    if (p->registeredRootImage && p->replacement) {
+        registeredWorkerRoot = NULL;
+        thread_stdin = p->stdin;
+        thread_stdout = p->stdout;
+        thread_stderr = p->stderr;
+        freeWorkerExec(p->replacement);
     }
     if (p->commandStarted) {
         fcntl(fileno(thread_stdin), F_SETNOSIGPIPE);
@@ -1829,7 +1839,7 @@ static void* run_function(void* parameters) {
     currentWebAssemblyCommandOrder = p->webAssemblyOrder;
     p->commandStarted = true;
     commandPid = p->pid;
-    registeredWorkerRoot = p->registeredRootImage != NULL;
+    registeredWorkerRoot = p->registeredRootImage ? p : NULL;
     currentOwnedStreams = p->ownedStreams;
     ios_log("Storing thread_id: %p pid: %d isPipeOut: %x isPipeErr: %x stdin %d stdout %d stderr %d command= %{public}.*s%s\n", pthread_self(), ios_currentPid(), p->isPipeOut, p->isPipeErr,
           (p->stdin == nil) ? -1 : fileno(p->stdin),
@@ -1935,7 +1945,10 @@ static void* run_function(void* parameters) {
             } else if (p->workerEligible && workerRequired(p->argv[0])) {
                 fprintf(p->stderr, "worker spawn required for %s: %s\n", p->argv[0], strerror(errno));
                 retval = 127;
-            } else retval = p->function(p->argc, p->argv);
+            } else {
+                retval = p->function(p->argc, p->argv);
+                if (p->registeredRootImage && p->replacement) retval = runWorkerExec(p);
+            }
         }
         p->returnedNormally = true;
         ios_storeCommandStatus(retval);
@@ -4218,6 +4231,167 @@ static int resolveRegisteredWorkerImage(const char *image, int (**entrypoint)(in
     *entrypoint = (int (*)(int, char **))symbol;
     *imageHandle = handle;
     return 0;
+}
+
+typedef struct workerExec {
+    int (*entry)(int, char **);
+    void *handle;
+    int argc, envc, directory;
+    char *image, **argv, **original, **env;
+    FILE *streams[3];
+    void *registration;
+    bool dispatched;
+} workerExec;
+
+static void freeWorkerExec(workerExec *next) {
+    if (!next) return;
+    ashell_unregister_owned_streams(&next->registration);
+    for (int i = 0; i < 3; i++) {
+        FILE *stream = next->streams[i];
+        if (!stream) continue;
+        // A pipe reader can leave with output still buffered. Darwin shares
+        // F_SETNOSIGPIPE with aliases, so restore it immediately after flushing.
+        int fd = fileno(stream);
+        if (i && next->dispatched && fcntl(fd, F_GETNOSIGPIPE) == 0 &&
+            fcntl(fd, F_SETNOSIGPIPE, 1) == 0) {
+            if (fflush(stream)) fpurge(stream);
+            fcntl(fd, F_SETNOSIGPIPE, 0);
+        }
+        fclose(stream);
+    }
+    if (next->directory >= 0) close(next->directory);
+    if (next->handle) dlclose(next->handle);
+    for (int i = 0; i < next->argc; i++) free(next->original[i]);
+    for (int i = 0; i < next->envc; i++) free(next->env[i]);
+    free(next->env);
+    free(next->original);
+    free(next->argv);
+    free(next->image);
+    free(next);
+}
+
+static int copyExecVector(char *const input[], char ***output, int *count) {
+    int length = 0;
+    while (input[length]) {
+        if (length == INT_MAX - 1) return E2BIG;
+        length++;
+    }
+    *output = calloc((size_t)length + 1, sizeof(char *));
+    if (!*output) return ENOMEM;
+    while (*count < length) {
+        char *value = strdup(input[*count]);
+        if (!value) return ENOMEM;
+        (*output)[(*count)++] = value;
+    }
+    return 0;
+}
+
+// Only the packaged catalog may introduce a framework at exec. The mutable
+// registry can disable or replace a command but cannot supply a loader path.
+static int loadWorkerReplacement(const char *image, workerExec *next) {
+    NSString *key = @(image);
+    NSURL *url = [NSBundle.mainBundle URLForResource:@"commandDictionary" withExtension:@"plist"];
+    if (!url) return ENOTSUP;
+    NSDictionary *catalog = [NSDictionary dictionaryWithContentsOfURL:url error:NULL];
+    NSArray *record = catalog[key];
+    if (![record isKindOfClass:NSArray.class] || record.count != 4 ||
+        ![record isEqual:commandList[key]] || ![record[0] isKindOfClass:NSString.class] ||
+        ![record[1] isKindOfClass:NSString.class]) return ENOTSUP;
+    NSString *library = record[0], *symbol = record[1];
+    NSString *name = library.lastPathComponent;
+    if (!name.length || !symbol.length || [name isEqualToString:@"."] || [name isEqualToString:@".."] ||
+        ![library isEqualToString:[NSString stringWithFormat:@"@rpath/%@.framework/%@", name, name]]) return ENOTSUP;
+    next->handle = dlopen(library.UTF8String, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+    if (!next->handle) return ENOEXEC;
+    next->entry = dlsym(next->handle, symbol.UTF8String);
+    return next->entry ? 0 : ENOEXEC;
+}
+
+int ios_stage_registered_worker_exec(const char *image, char *const argv[], char *const envp[],
+                                     const int streams[3], int directory) {
+    functionParameters *root = registeredWorkerRoot;
+    if (!root || commandPid != root->pid) return ESRCH;
+    if (root->replacement) return EBUSY;
+    if (!argv || !argv[0] || !envp || !streams) return EINVAL;
+    int (*entry)(int, char **) = NULL;
+    void *handle;
+    int error = resolveRegisteredWorkerImage(image, &entry, &handle);
+    if (error != 0 && error != ENOTSUP) return error;
+    error = 0;
+    if (strlen(image) >= NAME_MAX) return ENAMETOOLONG;
+    struct stat info;
+    if (fstat(directory, &info)) return errno;
+    if (!S_ISDIR(info.st_mode)) return ENOTDIR;
+    char path[MAXPATHLEN];
+    if (fcntl(directory, F_GETPATH, path) < 0) return errno;
+    if (!__allowed_cd_to_path(@(path))) return EACCES;
+    // Validate all sources before a duplicate can reuse a missing number.
+    for (int i = 0; i < 3; i++) if (fcntl(streams[i], F_GETFD) < 0) return errno;
+    workerExec *next = calloc(1, sizeof(*next));
+    if (!next) return ENOMEM;
+    next->entry = entry;
+    next->directory = fcntl(directory, F_DUPFD_CLOEXEC, 0);
+    if (next->directory < 0) error = errno;
+    if (!error && !(next->image = strdup(image))) error = ENOMEM;
+    if (!error) error = copyExecVector(argv, &next->original, &next->argc);
+    if (!error) error = copyExecVector(envp, &next->env, &next->envc);
+    if (!error) {
+        size_t bytes = ((size_t)next->argc + 1) * sizeof(char *);
+        next->argv = malloc(bytes);
+        if (!next->argv) error = ENOMEM;
+        else memcpy(next->argv, next->original, bytes);
+    }
+    for (int i = 0; !error && i < 3; i++) {
+        int fd = fcntl(streams[i], F_DUPFD_CLOEXEC, 0);
+        if (fd < 0) { error = errno; break; }
+        next->streams[i] = fdopen(fd, i == 0 ? "r" : "w");
+        if (!next->streams[i]) { error = errno; close(fd); }
+    }
+    // A nested command must borrow these streams just as it borrows the
+    // original worker streams. Its cleanup must not close the replacement's FILEs.
+    if (!error) error = ashell_register_owned_streams(next->streams[0], next->streams[1],
+                                                      next->streams[2], &next->registration);
+    if (!error) {
+        // Framework initializers run synchronously inside dlopen. Reserve the
+        // slot before they can attempt a second exec on this root.
+        root->replacement = next;
+        if (!entry) error = loadWorkerReplacement(image, next);
+        if (error) root->replacement = NULL;
+    }
+    if (error) freeWorkerExec(next);
+    return error;
+}
+
+extern void ios_adoptExecEnvironment(pid_t pid, char **variables, int count);
+static int runWorkerExec(functionParameters *root) {
+    workerExec *next = root->replacement;
+    if (ios_currentPid() != root->pid || ios_fchdir(next->directory)) return 126;
+    pthread_mutex_lock(&pid_mtx);
+    if (ios_currentPid() != root->pid) {
+        pthread_mutex_unlock(&pid_mtx);
+        return 126;
+    }
+    ios_adoptExecEnvironment(root->pid, next->env, next->envc);
+    next->env = NULL;
+    next->envc = 0;
+    pthread_mutex_unlock(&pid_mtx);
+    if (next->handle) {
+        // The root started in MAIN/SELF. Let ordinary cleanup restore the
+        // replacement's signal handlers before releasing its framework.
+        pthread_mutex_lock(&commandSignalMutex);
+        root->dlHandle = next->handle;
+        root->function = next->entry;
+        next->handle = NULL;
+        pthread_mutex_unlock(&commandSignalMutex);
+    }
+    strlcpy(currentSession->commandName[0], next->image, NAME_MAX);
+    thread_stdin = next->streams[0];
+    thread_stdout = next->streams[1];
+    thread_stderr = next->streams[2];
+    ios_getoptReset();
+    __db_getopt_reset = 1;
+    next->dispatched = true;
+    return next->entry(next->argc, next->argv);
 }
 
 int ios_check_registered_worker_image(const char *image) {

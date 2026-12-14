@@ -255,6 +255,8 @@ Build/register it as a command framework with `-Dmain=spawn_context_main`, Found
 
 Build and run the executable as for `window-size.m` above, using `-fobjc-arc -I . -Wl,-export_dynamic`. Use `registered-worker-image.m` as the input and put an empty `commandDictionary.plist` next to the executable (`plutil -create xml1`). Run the same binary against the prior framework for an absent-API exit 66, then against the candidate for `registered worker image lookup and launch: PASS` and exit 0.
 
+Use the same build command with `registered-worker-exec.m` to test replacement on that thread. The fixture checks that a missing name or invalid stream leaves the current image intact. On success, the old entry returns before the new one runs. The new entry observes the original PID and thread, literal arguments, a fresh environment and the retained directory. The caller must receive exit status 17 and see the redirected stream close. The fixture prints `registered worker exec: PASS` on success.
+
 # Spawned PID ownership
 
 `spawn-pid-reuse.m` lets a real Dash worker exit 7, then rotates the public PID allocator before calling `ios_wait4`. The worker PID must not be allocated again until the waiter reads its exit status; a second wait must fail with `ECHILD`. The pre-fix runtime reports `unreaped worker PID: FAIL` with `reused=1` and `waited=-1`. After reaping, the test recycles the PID, registers an ordinary thread and sends SIGINT through `ios_killpid`. The signal handler must run without cancelling the ordinary thread. The thread explicitly unblocks SIGINT because the host may pass a blocked mask.
