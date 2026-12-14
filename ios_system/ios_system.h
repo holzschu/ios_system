@@ -102,6 +102,9 @@ void ashell_unregister_owned_streams(void **registration);
 extern void ios_settty(FILE* _tty);
 extern void ios_setCommandTTY(FILE* tty);
 extern int ios_getCommandTTY(void);
+// Borrow both streams until the caller clears the registration before closing them.
+extern void ios_setSplitCommandTTY(FILE* input, FILE* output);
+extern int ios_getSplitCommandTTYInput(void);
 // Preserve the UI terminal default; native jobs opt into actual descriptor checks.
 extern void ios_useNativeTTY(bool enabled);
 extern int ios_getstdin(void);
