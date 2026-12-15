@@ -50,6 +50,12 @@ bool ios_is_registered_worker_root(void);
  * descriptors. Returns an errno value, leaving the command intact on refusal. */
 int ios_stage_registered_worker_exec(const char *image, char *const argv[], char *const envp[],
                                      const int streams[3], int directory);
+/* The same handoff for a command entered through ios_system. The calling
+ * thread must own the current PID when staging and when committing the
+ * directory and environment. Later pipeline starts can change ios_currentPid().
+ * Use ios_commandPid() for command identity. This does not confer worker-root status. */
+int ios_stage_command_exec(const char *image, char *const argv[], char *const envp[],
+                           const int streams[3], int directory);
 /* Start a registered image in another isolated worker, without shell or host
  * fallback. argv is data; image is an exact registry key. On success *pid is
  * the allocated worker PID and the caller must reap it. On error *pid is

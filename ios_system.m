@@ -493,12 +493,12 @@ extern void ios_waitForThreadCompletion(pid_t pid);
 
 // pid of the command running on this thread, so exit() can record its status too.
 static __thread pid_t commandPid = -1;
-static __thread functionParameters *registeredWorkerRoot;
+static __thread functionParameters *runningCommand;
 static void freeWorkerExec(struct workerExec *);
 static int runWorkerExec(functionParameters *);
 
 bool ios_is_registered_worker_root(void) {
-    return registeredWorkerRoot != NULL;
+    return runningCommand && runningCommand->registeredRootImage;
 }
 
 // Allocation owns adapter state, including slots claimed without ios_system.
@@ -824,6 +824,93 @@ void ashell_unregister_owned_streams(void **registration) {
     *registration = NULL;
 }
 
+// Both transitions run under commandSignalMutex. An exec changes images
+// without ending the thread or resetting the session's window signal.
+static void attachCommandImage(functionParameters *p) {
+    functionParameters *signalOwner = runningSignalCommands;
+    while (signalOwner != NULL && signalOwner->dlHandle != p->dlHandle)
+        signalOwner = signalOwner->nextSignalCommand;
+    for (int number = 1; number < NSIG; number++) {
+        // Commands sharing an image also share the disposition from before its first command.
+        if (signalOwner != NULL) {
+            p->savedSignalActionsValid[number] = signalOwner->savedSignalActionsValid[number];
+            if (p->savedSignalActionsValid[number])
+                p->savedSignalActions[number] = signalOwner->savedSignalActions[number];
+        } else {
+            p->savedSignalActionsValid[number] = sigaction(number, NULL, &p->savedSignalActions[number]) == 0;
+        }
+        p->savedSignalImagePaths[number] = NULL;
+        if (p->savedSignalActionsValid[number]) {
+            Dl_info image;
+            bool hasImage = signalOwner != NULL ? signalOwner->savedSignalImagePaths[number] != NULL :
+                dladdr(p->savedSignalActions[number].sa_handler, &image) != 0;
+            if (hasImage) {
+                p->savedSignalImageBases[number] = signalOwner != NULL ? signalOwner->savedSignalImageBases[number] : image.dli_fbase;
+                p->savedSignalImagePaths[number] = strdup(signalOwner != NULL ? signalOwner->savedSignalImagePaths[number] : image.dli_fname);
+                if (p->savedSignalImagePaths[number] == NULL) {
+                    memset(&p->savedSignalActions[number], 0, sizeof(struct sigaction));
+                    sigemptyset(&p->savedSignalActions[number].sa_mask);
+                    p->savedSignalActions[number].sa_handler = SIG_DFL;
+                }
+            }
+        }
+    }
+    p->signalThread = pthread_self();
+    p->nextSignalCommand = runningSignalCommands;
+    runningSignalCommands = p;
+}
+
+static bool detachCommandImage(functionParameters *p, bool *shared) {
+    bool restoredWindowSignal = false;
+    bool sharedImageIsRunning = false;
+    functionParameters **command = &runningSignalCommands;
+    while (*command != NULL) {
+        if (*command == p) *command = p->nextSignalCommand;
+        else {
+            if ((*command)->dlHandle == p->dlHandle) sharedImageIsRunning = true;
+            command = &(*command)->nextSignalCommand;
+        }
+    }
+    if ((p->dlHandle != RTLD_SELF) && (p->dlHandle != RTLD_MAIN_ONLY)
+        && (p->dlHandle != RTLD_DEFAULT) && (p->dlHandle != RTLD_NEXT)) {
+        Dl_info commandImage;
+        if (!sharedImageIsRunning && dladdr(p->function, &commandImage)) {
+            for (int number = 1; number < NSIG; number++) {
+                struct sigaction action;
+                Dl_info handlerImage;
+                if (p->savedSignalActionsValid[number] &&
+                    sigaction(number, NULL, &action) == 0 &&
+                    dladdr(action.sa_handler, &handlerImage) &&
+                    handlerImage.dli_fbase == commandImage.dli_fbase) {
+                    // Do not leave a callback pointing into the image we are unloading.
+                    struct sigaction saved = p->savedSignalActions[number];
+                    if (p->savedSignalImagePaths[number] != NULL) {
+                        Dl_info savedImage;
+                        if (!dladdr(saved.sa_handler, &savedImage) ||
+                            savedImage.dli_fbase != p->savedSignalImageBases[number] ||
+                            strcmp(savedImage.dli_fname, p->savedSignalImagePaths[number]) != 0) {
+                            // Another command may already have unloaded the previous handler.
+                            memset(&saved, 0, sizeof(saved));
+                            sigemptyset(&saved.sa_mask);
+                            saved.sa_handler = SIG_DFL;
+                        }
+                    }
+                    if (sigaction(number, &saved, NULL) == 0 && number == SIGWINCH)
+                        restoredWindowSignal = true;
+                }
+            }
+        }
+    }
+    for (int number = 1; number < NSIG; number++) free(p->savedSignalImagePaths[number]);
+    if (shared) *shared = sharedImageIsRunning;
+    return restoredWindowSignal;
+}
+
+static void closeCommandImage(void *handle) {
+    if (handle && handle != RTLD_SELF && handle != RTLD_MAIN_ONLY &&
+        handle != RTLD_DEFAULT && handle != RTLD_NEXT) dlclose(handle);
+}
+
 static void cleanup_function(void* parameters) {
     // This function is called when pthread_exit() or ios_kill() is called
     pthread_t current_thread = pthread_self();
@@ -879,8 +966,8 @@ static void cleanup_function(void* parameters) {
         }
         currentSession->activePager = FALSE;
     }
-    if (p->registeredRootImage && p->replacement) {
-        registeredWorkerRoot = NULL;
+    runningCommand = NULL;
+    if (p->replacement) {
         thread_stdin = p->stdin;
         thread_stdout = p->stdout;
         thread_stderr = p->stderr;
@@ -1023,47 +1110,9 @@ static void cleanup_function(void* parameters) {
     for (int i = 0; i < p->argc; i++) free(p->argv_ref[i]);
     if (p->argv_ref != p->argv) free(p->argv_ref);
     free(p->argv);
-    bool restoredWindowSignal = false;
-    bool sharedImageIsRunning = false;
     pthread_mutex_lock(&commandSignalMutex);
-    functionParameters **command = &runningSignalCommands;
-    while (*command != NULL) {
-        if (*command == p) *command = p->nextSignalCommand;
-        else {
-            if ((*command)->dlHandle == p->dlHandle) sharedImageIsRunning = true;
-            command = &(*command)->nextSignalCommand;
-        }
-    }
-    if ((p->dlHandle != RTLD_SELF) && (p->dlHandle != RTLD_MAIN_ONLY)
-        && (p->dlHandle != RTLD_DEFAULT) && (p->dlHandle != RTLD_NEXT)) {
-        Dl_info commandImage;
-        if (!sharedImageIsRunning && dladdr(p->function, &commandImage)) {
-            for (int number = 1; number < NSIG; number++) {
-                struct sigaction action;
-                Dl_info handlerImage;
-                if (p->savedSignalActionsValid[number] &&
-                    sigaction(number, NULL, &action) == 0 &&
-                    dladdr(action.sa_handler, &handlerImage) &&
-                    handlerImage.dli_fbase == commandImage.dli_fbase) {
-                    // Do not leave a callback pointing into the image we are unloading.
-                    struct sigaction saved = p->savedSignalActions[number];
-                    if (p->savedSignalImagePaths[number] != NULL) {
-                        Dl_info savedImage;
-                        if (!dladdr(saved.sa_handler, &savedImage) ||
-                            savedImage.dli_fbase != p->savedSignalImageBases[number] ||
-                            strcmp(savedImage.dli_fname, p->savedSignalImagePaths[number]) != 0) {
-                            // Another command may already have unloaded the previous handler.
-                            memset(&saved, 0, sizeof(saved));
-                            sigemptyset(&saved.sa_mask);
-                            saved.sa_handler = SIG_DFL;
-                        }
-                    }
-                    if (sigaction(number, &saved, NULL) == 0 && number == SIGWINCH)
-                        restoredWindowSignal = true;
-                }
-            }
-        }
-    }
+    bool sharedImageIsRunning = false;
+    bool restoredWindowSignal = detachCommandImage(p, &sharedImageIsRunning);
     // Reset SIGWINCH when the root/main thread ends, unless a shared command or restored host handler still owns it.
     // Do this before another command can join this image and install its handler.
     if (!restoredWindowSignal && !sharedImageIsRunning &&
@@ -1074,9 +1123,7 @@ static void cleanup_function(void* parameters) {
         sigaction(SIGWINCH, &sa, NULL);
     }
     pthread_mutex_unlock(&commandSignalMutex);
-    if ((p->dlHandle != RTLD_SELF) && (p->dlHandle != RTLD_MAIN_ONLY)
-        && (p->dlHandle != RTLD_DEFAULT) && (p->dlHandle != RTLD_NEXT)) dlclose(p->dlHandle);
-    for (int number = 1; number < NSIG; number++) free(p->savedSignalImagePaths[number]);
+    closeCommandImage(p->dlHandle);
     // Keep parameters alive while the cancellation list still references them.
     if (isLastThread) {
         ios_log("Terminating lastthread of currentSession %p lastThreadId %p pid: %d\n", current_thread, currentSession->lastThreadId, ios_currentPid());
@@ -2064,7 +2111,6 @@ static void* run_function(void* parameters) {
     currentWebAssemblyCommandOrder = p->webAssemblyOrder;
     p->commandStarted = true;
     commandPid = p->pid;
-    registeredWorkerRoot = p->registeredRootImage ? p : NULL;
     currentOwnedStreams = p->ownedStreams;
     ios_log("Storing thread_id: %p pid: %d isPipeOut: %x isPipeErr: %x stdin %d stdout %d stderr %d command= %{public}.*s%s\n", pthread_self(), ios_currentPid(), p->isPipeOut, p->isPipeErr,
           (p->stdin == nil) ? -1 : fileno(p->stdin),
@@ -2112,37 +2158,7 @@ static void* run_function(void* parameters) {
     p->argv_ref = (char **)malloc(sizeof(char*) * (p->argc + 1));
     for (int i = 0; i < p->argc; i++) p->argv_ref[i] = p->argv[i];
     pthread_mutex_lock(&commandSignalMutex);
-    functionParameters *signalOwner = runningSignalCommands;
-    while (signalOwner != NULL && signalOwner->dlHandle != p->dlHandle)
-        signalOwner = signalOwner->nextSignalCommand;
-    for (int number = 1; number < NSIG; number++) {
-        // Commands sharing an image also share the disposition from before its first command.
-        if (signalOwner != NULL) {
-            p->savedSignalActionsValid[number] = signalOwner->savedSignalActionsValid[number];
-            if (p->savedSignalActionsValid[number])
-                p->savedSignalActions[number] = signalOwner->savedSignalActions[number];
-        } else {
-            p->savedSignalActionsValid[number] = sigaction(number, NULL, &p->savedSignalActions[number]) == 0;
-        }
-        p->savedSignalImagePaths[number] = NULL;
-        if (p->savedSignalActionsValid[number]) {
-            Dl_info image;
-            bool hasImage = signalOwner != NULL ? signalOwner->savedSignalImagePaths[number] != NULL :
-                dladdr(p->savedSignalActions[number].sa_handler, &image) != 0;
-            if (hasImage) {
-                p->savedSignalImageBases[number] = signalOwner != NULL ? signalOwner->savedSignalImageBases[number] : image.dli_fbase;
-                p->savedSignalImagePaths[number] = strdup(signalOwner != NULL ? signalOwner->savedSignalImagePaths[number] : image.dli_fname);
-                if (p->savedSignalImagePaths[number] == NULL) {
-                    memset(&p->savedSignalActions[number], 0, sizeof(struct sigaction));
-                    sigemptyset(&p->savedSignalActions[number].sa_mask);
-                    p->savedSignalActions[number].sa_handler = SIG_DFL;
-                }
-            }
-        }
-    }
-    p->signalThread = pthread_self();
-    p->nextSignalCommand = runningSignalCommands;
-    runningSignalCommands = p;
+    attachCommandImage(p);
     pthread_mutex_unlock(&commandSignalMutex);
     pthread_cleanup_push(cleanup_function, parameters);
     @try
@@ -2175,8 +2191,10 @@ static void* run_function(void* parameters) {
                 fprintf(p->stderr, "worker spawn required for %s: %s\n", p->argv[0], strerror(errno));
                 retval = 127;
             } else {
+                runningCommand = p;
                 retval = p->function(p->argc, p->argv);
-                if (p->registeredRootImage && p->replacement) retval = runWorkerExec(p);
+                if (p->replacement) retval = runWorkerExec(p);
+                runningCommand = NULL;
             }
         }
         p->returnedNormally = true;
@@ -2677,53 +2695,7 @@ void __cd_to_dir(NSString *newDir, NSFileManager *fileManager) {
 
 // For some Unix commands that call fchdir (including vim):
 #undef fchdir
-int ios_fchdir(const int fd) {
-    // NSLog(@"Locking for thread %x in ios_fchdir\n", pthread_self());
-    ios_cleanupWait(); // Don't chdir while a command is ending.
-    // We cannot have someone change the current directory while a command is starting or terminating.
-    // hence the mutex_lock here.
-    pthread_mutex_lock(&pid_mtx);
-    int result = fchdir(fd);
-    if (result < 0) {
-        // NSLog(@"Unlocking for thread %x in ios_fchdir\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
-        return result;
-    }
-    // We managed to change the directory. Update currentSession as well:
-    // Was that allowed?
-    // Allowed "cd" = below miniRoot *or* below localMiniRoot
-    // NSFileManager *fileManager = [[NSFileManager alloc] init];
-    NSString* resultDir = [NSFileManager.defaultManager currentDirectoryPath];
-    // NSLog(@"Inside fchdir, path: %s for session: %s\n", resultDir.UTF8String, (char*)currentSession->context);
-
-    if (__allowed_cd_to_path(resultDir)) {
-        strcpy(currentSession->previousDirectory, currentSession->currentDir);
-        strcpy(currentSession->currentDir, [resultDir UTF8String]);
-        errno = 0;
-        // NSLog(@"Unlocking for thread %x in ios_fchdir\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
-        return 0;
-    }
-    
-    errno = EACCES; // Permission denied
-    // If the user tried to go above the miniRoot, set it to miniRoot
-    if ([miniRoot hasPrefix:resultDir]) {
-        [NSFileManager.defaultManager changeCurrentDirectoryPath:miniRoot];
-        strcpy(currentSession->currentDir, [miniRoot UTF8String]);
-        strcpy(currentSession->previousDirectory, currentSession->currentDir);
-    } else {
-        // go back to where we were before:
-        [NSFileManager.defaultManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
-    }
-    // NSLog(@"Unlocking for thread %x in ios_fchdir\n", pthread_self());
-    pthread_mutex_unlock(&pid_mtx);
-    return -1;
-}
-
-int ios_fchdir_nolock(const int fd) {
-    // NSLog(@"fchdir_nolock: %x thread %x\n", fd, pthread_self());
-    // Same function as fchdir, except it does not lock. To be called when resetting directory after fork().
-    ios_cleanupWait(); // Don't chdir while a command is ending.
+static int changeDirectoryByDescriptor(const int fd) {
     int result = fchdir(fd);
     if (result < 0) {
         return result;
@@ -2754,6 +2726,20 @@ int ios_fchdir_nolock(const int fd) {
     }
     // NSLog(@"fchdir_nolock, failure\n");
     return -1;
+}
+
+int ios_fchdir(const int fd) {
+    ios_cleanupWait(); // Don't chdir while a command is ending.
+    pthread_mutex_lock(&pid_mtx);
+    int result = changeDirectoryByDescriptor(fd);
+    pthread_mutex_unlock(&pid_mtx);
+    return result;
+}
+
+int ios_fchdir_nolock(const int fd) {
+    // Used when resetting the directory after fork.
+    ios_cleanupWait();
+    return changeDirectoryByDescriptor(fd);
 }
 
 int chdir_nolock(const char* path) {
@@ -4569,17 +4555,20 @@ static int loadWorkerReplacement(const char *image, workerExec *next) {
         ![record[1] isKindOfClass:NSString.class]) return ENOTSUP;
     NSString *library = record[0], *symbol = record[1];
     NSString *name = library.lastPathComponent;
-    if (!name.length || !symbol.length || [name isEqualToString:@"."] || [name isEqualToString:@".."] ||
-        ![library isEqualToString:[NSString stringWithFormat:@"@rpath/%@.framework/%@", name, name]]) return ENOTSUP;
-    next->handle = dlopen(library.UTF8String, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+    if (!name.length || !symbol.length || [name isEqualToString:@"."] || [name isEqualToString:@".."]) return ENOTSUP;
+    NSString *relative = [NSString stringWithFormat:@"%@.framework/%@", name, name];
+    NSString *installName = [@"@rpath/" stringByAppendingString:relative];
+    // The app catalog omits @rpath/. Never resolve a framework against the guest cwd.
+    if (![library isEqualToString:installName] && ![library isEqualToString:relative]) return ENOTSUP;
+    next->handle = dlopen(installName.UTF8String, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     if (!next->handle) return ENOEXEC;
     next->entry = dlsym(next->handle, symbol.UTF8String);
     return next->entry ? 0 : ENOEXEC;
 }
 
-int ios_stage_registered_worker_exec(const char *image, char *const argv[], char *const envp[],
-                                     const int streams[3], int directory) {
-    functionParameters *root = registeredWorkerRoot;
+static int stageCommandExec(const char *image, char *const argv[], char *const envp[],
+                            const int streams[3], int directory) {
+    functionParameters *root = runningCommand;
     if (!root || commandPid != root->pid) return ESRCH;
     if (root->replacement) return EBUSY;
     if (!argv || !argv[0] || !envp || !streams) return EINVAL;
@@ -4632,12 +4621,27 @@ int ios_stage_registered_worker_exec(const char *image, char *const argv[], char
     return error;
 }
 
+int ios_stage_registered_worker_exec(const char *image, char *const argv[], char *const envp[],
+                                     const int streams[3], int directory) {
+    if (!ios_is_registered_worker_root()) return ESRCH;
+    return stageCommandExec(image, argv, envp, streams, directory);
+}
+
+int ios_stage_command_exec(const char *image, char *const argv[], char *const envp[],
+                           const int streams[3], int directory) {
+    if (!runningCommand || ios_is_registered_worker_root()) return ESRCH;
+    if (ios_currentPid() != commandPid) return EBUSY;
+    return stageCommandExec(image, argv, envp, streams, directory);
+}
+
 extern void ios_adoptExecEnvironment(pid_t pid, char **variables, int count);
 static int runWorkerExec(functionParameters *root) {
     workerExec *next = root->replacement;
-    if (ios_currentPid() != root->pid || ios_fchdir(next->directory)) return 126;
+    // A pipeline sibling can claim the current PID after staging. Check it
+    // under the same lock as the directory and environment handoff.
+    ios_cleanupWait();
     pthread_mutex_lock(&pid_mtx);
-    if (ios_currentPid() != root->pid) {
+    if (ios_currentPid() != root->pid || changeDirectoryByDescriptor(next->directory)) {
         pthread_mutex_unlock(&pid_mtx);
         return 126;
     }
@@ -4645,16 +4649,18 @@ static int runWorkerExec(functionParameters *root) {
     next->env = NULL;
     next->envc = 0;
     pthread_mutex_unlock(&pid_mtx);
-    if (next->handle) {
-        // The root started in MAIN/SELF. Let ordinary cleanup restore the
-        // replacement's signal handlers before releasing its framework.
-        pthread_mutex_lock(&commandSignalMutex);
-        root->dlHandle = next->handle;
-        root->function = next->entry;
-        next->handle = NULL;
-        pthread_mutex_unlock(&commandSignalMutex);
-    }
-    strlcpy(currentSession->commandName[0], next->image, NAME_MAX);
+    // The interpreter has returned. Restore its handlers before releasing
+    // its framework, even when the new entry lives in MAIN or SELF.
+    void *previous = root->dlHandle;
+    pthread_mutex_lock(&commandSignalMutex);
+    detachCommandImage(root, NULL);
+    root->dlHandle = next->handle ?: RTLD_MAIN_ONLY;
+    root->function = next->entry;
+    next->handle = NULL;
+    attachCommandImage(root);
+    pthread_mutex_unlock(&commandSignalMutex);
+    closeCommandImage(previous);
+    if (root->registeredRootImage) strlcpy(currentSession->commandName[0], next->image, NAME_MAX);
     thread_stdin = next->streams[0];
     thread_stdout = next->streams[1];
     thread_stderr = next->streams[2];
