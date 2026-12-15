@@ -277,6 +277,8 @@ Build and run the executable as for `window-size.m` above, using `-fobjc-arc -I 
 
 Use the same build command with `registered-worker-exec.m` to test replacement on that thread. The fixture checks that a missing name or invalid stream leaves the current image intact. On success, the old entry returns before the new one runs. The new entry observes the original PID and thread, literal arguments, a fresh environment and the retained directory. The caller must receive exit status 17 and see the redirected stream close. The fixture prints `registered worker exec: PASS` on success.
 
+Run the same executable again with the argument `command`. It enters through `ios_execv_async` and stages the replacement through `ios_stage_command_exec`. The worker-only API must reject the ordinary command, and neither image may report worker-root status. The replacement must still retain its PID and thread and return status 17. Expect `command exec: PASS` and exit 0.
+
 # Spawned PID ownership
 
 `spawn-pid-reuse.m` lets a real Dash worker exit 7, then rotates the public PID allocator before calling `ios_wait4`. The worker PID must not be allocated again until the waiter reads its exit status; a second wait must fail with `ECHILD`. The pre-fix runtime reports `unreaped worker PID: FAIL` with `reused=1` and `waited=-1`. After reaping, the test recycles the PID, registers an ordinary thread and sends SIGINT through `ios_killpid`. The signal handler must run without cancelling the ordinary thread. The thread explicitly unblocks SIGINT because the host may pass a blocked mask.
@@ -479,7 +481,7 @@ Run the host-admission and pane-relay probes above. A listed Python command must
 
 # Pipeline command environment
 
-`pipeline-environment.m` starts two commands through `ios_execv_async` with different values for the same variable. The reader inspects its environment while the writer is running. It uses `ios_commandEnvironment` when available and the old `environmentVariables(ios_currentPid())` lookup on the base framework. The base exits 1 because the reader sees the writer's value. The updated framework exits 0.
+`pipeline-environment.m` starts two commands through `ios_execv_async` with different values for the same variable. The reader inspects its environment while the writer is running. It uses `ios_commandEnvironment` when available and the old `environmentVariables(ios_currentPid())` lookup on the base framework. The probe also compares each command's `ios_commandPid()` with the PID reserved for it by `ios_fork()`. The old `ios_currentPid()` lookup can return the writer's PID to both commands. The probe exits 0 only if the reader retains its environment and each command reports its own PID.
 
 Build the framework as in "Session window size" and run the same probe against both versions.
 
@@ -493,3 +495,11 @@ plutil -insert env-writer -json '["MAIN","environment_writer","","none"]' "$dir/
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -Wall -Wextra -Werror -fobjc-arc -Wl,-export_dynamic -I . -I ios_system -F "$dir/Frameworks" -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks tests/pipeline-environment.m -o "$dir/probe"
 xcrun simctl spawn "$SIMULATOR_UDID" "$dir/probe"
 ```
+
+# Spawned worker disconnect
+
+Run the pane-relay probe above. Its broker closes the connection and waits until the caller has reused the command name after `ios_posix_spawn`. The probe checks that `ios_wait4` reports exit status 125 and stderr still names `spawned-editor`. On the old framework, the proxy dereferences a null argument vector and the process dies with SIGSEGV.
+
+# Command replacement across images
+
+With a booted Simulator selected in `SIMULATOR_UDID`, run `bash tests/exec-images.sh "$PWD/.build/ios_system/ios_system.xcframework/ios-arm64_x86_64-simulator"` after `swift run --package-path xcfs build ios_system`. The two fixture frameworks exercise replacement from a framework into MAIN and into a second framework named by a relative catalog entry. The first image's SIGUSR1 handler must survive while another command still uses it and disappear after the last command leaves. A sibling that claims the current PID between staging and dispatch must prevent the replacement from entering. Once the handoff commits, the running command retains its own PID through `ios_commandPid()` even if a sibling takes the global current PID.

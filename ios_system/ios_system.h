@@ -52,6 +52,8 @@ extern void ios_storeThreadId(pthread_t thread);
 extern void ios_releaseThread(pthread_t thread);
 extern void ios_releaseThreadId(pid_t pid);
 extern pid_t ios_currentPid(void);
+// The command running on the calling thread, or -1 outside a command.
+extern pid_t ios_commandPid(void);
 extern int ios_getCommandStatus(void);
 extern const char* ios_progname(void);
 extern char * ios_getenv(const char *name);
