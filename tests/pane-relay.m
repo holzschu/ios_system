@@ -1,5 +1,6 @@
 // Standalone broker fixture. Export the symbols with -Wl,-export_dynamic.
 #import "ios_system.h"
+#include "ios_spawn.h"
 #include <errno.h>
 #include <stdatomic.h>
 #include <sys/socket.h>
@@ -51,7 +52,19 @@ int ashell_worker_spawn(const char *command, const char *cwd, unsigned cols, uns
                         const char *const *env, int *fd, void **job) {
     return strstr(command, "pane-tool") ? disconnect(fd, job) : ENOEXEC;
 }
-int ashell_worker_poll(void *job, int *status) { return -EPIPE; }
+static dispatch_semaphore_t reused;
+int ashell_worker_spawn_ex(const char *command, const char *cwd, unsigned cols, unsigned rows,
+                           const char *const *env, void *options, int *fd, void **job) {
+    if (!strstr(command, "spawned-editor"))
+        return ashell_worker_spawn(command, cwd, cols, rows, env, fd, job);
+    int error = disconnect(fd, job);
+    if (!error) *job = &reused;
+    return error;
+}
+int ashell_worker_poll(void *job, int *status) {
+    if (job == &reused) dispatch_semaphore_wait(reused, DISPATCH_TIME_FOREVER);
+    return -EPIPE;
+}
 int ashell_worker_close_stdin(void *job) { return 0; }
 int ashell_worker_cancel(void *job) { return 0; }
 void ashell_worker_release(void *job) {}
@@ -131,12 +144,28 @@ int main(void) {
         [files removeItemAtPath:directory error:NULL];
         if (result != 17) return 15;
         if (atomic_load(&forwarded) != 2) return 16;
+        // The proxy continues running after the caller can reuse argv.
+        reused = dispatch_semaphore_create(0);
+        char name[] = "spawned-editor";
+        char *args[] = {name, NULL}, *env[] = {NULL};
+        thread_stdin = stdin;
+        thread_stdout = stdout;
+        thread_stderr = errors;
+        pid_t child;
+        if (ios_posix_spawn(&child, name, NULL, NULL, args, env)) return 23;
+        name[0] = 0;
+        dispatch_semaphore_signal(reused);
+        int status;
+        if (ios_wait4(child, &status, 0, NULL, NULL) != child ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 125) return 24;
+        thread_stderr = stderr;
         rewind(errors);
         char text[4096] = {0};
         fread(text, 1, sizeof(text) - 1, errors);
         ios_setStreams(stdin, stdout, stderr);
         fclose(errors);
         dprintf(2, "%s", text);
+        if (!strstr(text, "spawned-editor: worker connection failed:")) return 25;
         if (!strstr(text, "pane-tool: worker connection failed:")) return 7;
         if (!strstr(text, strerror(EBUSY))) return 10;
         return 0;

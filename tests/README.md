@@ -493,3 +493,7 @@ plutil -insert env-writer -json '["MAIN","environment_writer","","none"]' "$dir/
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -Wall -Wextra -Werror -fobjc-arc -Wl,-export_dynamic -I . -I ios_system -F "$dir/Frameworks" -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks tests/pipeline-environment.m -o "$dir/probe"
 xcrun simctl spawn "$SIMULATOR_UDID" "$dir/probe"
 ```
+
+# Spawned worker disconnect
+
+Run the pane-relay probe above. Its broker closes the connection and waits until the caller has reused the command name after `ios_posix_spawn`. The probe checks that `ios_wait4` reports exit status 125 and stderr still names `spawned-editor`. On the old framework, the proxy dereferences a null argument vector and the process dies with SIGSEGV.

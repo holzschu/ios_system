@@ -1605,6 +1605,7 @@ typedef struct {
     int fd, errFd;
     void *job;
     void *ready;
+    const char *name;
     atomic_uint *escapeControl;
 } admittedWorker;
 
@@ -1827,7 +1828,8 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
     if (run.state == 1) *status = run.status;
     else {
         int error = run.state < 0 ? -run.state : ETIMEDOUT;
-        fprintf(p->stderr, "%s: %s connection failed: %s\n", p->argv[0], host ? "host" : "worker", strerror(error));
+        const char *name = admitted ? admitted->name : p->argv[0];
+        fprintf(p->stderr, "%s: %s connection failed: %s\n", name, host ? "host" : "worker", strerror(error));
         fflush(p->stderr);
         *status = 125;
     }
@@ -1878,6 +1880,7 @@ typedef struct {
     atomic_uint escapeControl;
     void *start;
     bool admitted;
+    char name[];
 } spawnedWorker;
 
 static void spawnedWorkerCleanup(void *argument) {
@@ -1943,8 +1946,11 @@ static int spawnWorker(pid_t *pid, const char *path,
             descriptors[action.target] = source;
         }
     }
-    spawnedWorker *child = calloc(1, sizeof(*child));
+    // The proxy has no argv and may outlive the caller's argument storage.
+    size_t nameSize = strlen(argv[0]) + 1;
+    spawnedWorker *child = calloc(1, sizeof(*child) + nameSize);
     if (child == NULL) return ENOMEM;
+    child->worker.name = memcpy(child->name, argv[0], nameSize);
     if (sftpEscape) {
         atomic_init(&child->escapeControl, 0);
         child->worker.escapeControl = &child->escapeControl;
