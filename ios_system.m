@@ -3628,6 +3628,10 @@ int ios_execve(const char *path, char* const argv[], char* envp[]) {
 }
 
 extern char** environmentVariables(pid_t pid);
+pid_t ios_commandPid(void) {
+    return commandPid;
+}
+
 char **ios_commandEnvironment(void) {
     // A sibling in the same pipeline can already be preparing its exec environment.
     // Spawned worker tokens have no entry in the ordinary environment table.

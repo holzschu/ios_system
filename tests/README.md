@@ -479,7 +479,7 @@ Run the host-admission and pane-relay probes above. A listed Python command must
 
 # Pipeline command environment
 
-`pipeline-environment.m` starts two commands through `ios_execv_async` with different values for the same variable. The reader inspects its environment while the writer is running. It uses `ios_commandEnvironment` when available and the old `environmentVariables(ios_currentPid())` lookup on the base framework. The base exits 1 because the reader sees the writer's value. The updated framework exits 0.
+`pipeline-environment.m` starts two commands through `ios_execv_async` with different values for the same variable. The reader inspects its environment while the writer is running. It uses `ios_commandEnvironment` when available and the old `environmentVariables(ios_currentPid())` lookup on the base framework. The probe also compares each command's `ios_commandPid()` with the PID reserved for it by `ios_fork()`. The old `ios_currentPid()` lookup can return the writer's PID to both commands. The probe exits 0 only if the reader retains its environment and each command reports its own PID.
 
 Build the framework as in "Session window size" and run the same probe against both versions.
 
