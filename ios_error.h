@@ -108,6 +108,9 @@ extern int ios_setenv(const char* variableName, const char* value, int overwrite
 int ios_unsetenv(const char* variableName);
 extern int ios_putenv(char *string);
 extern char** environmentVariables(pid_t pid);
+// Borrow the ordinary command environment until mutation or exit.
+// Unregistered callers and worker tokens use the current PID as before.
+extern char **ios_commandEnvironment(void);
 
 extern int ios_isatty(int fd);
 extern pthread_t ios_getLastThreadId(void);  // deprecated

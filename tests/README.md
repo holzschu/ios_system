@@ -476,3 +476,20 @@ Build `pane-relay.m` the same way, adding `-Wl,-export_dynamic` so ios_system ca
 # Pane routing after command lookup
 
 Run the host-admission and pane-relay probes above. A listed Python command must reach host admission even though it has no Wasm argument. Dash can discover a configured bare launcher when the worker cannot list the host directory. The same launcher must also reach the host after expanding a visible script's shebang in ~/Library/bin. The relay checks the interpreter, script path and argument through ios_execv. A same-named script outside that directory must not trigger forwarding. The wasm3 fixture returns 31 locally and 17 on the host. A dangling symlink, a directory and a link to a 10 MiB module must reach the host. A link to a module one byte smaller stays in the worker.
+
+# Pipeline command environment
+
+`pipeline-environment.m` starts two commands through `ios_execv_async` with different values for the same variable. The reader inspects its environment while the writer is running. It uses `ios_commandEnvironment` when available and the old `environmentVariables(ios_currentPid())` lookup on the base framework. The base exits 1 because the reader sees the writer's value. The updated framework exits 0.
+
+Build the framework as in "Session window size" and run the same probe against both versions.
+
+```sh
+dir="$PWD/.build/pipeline-environment"
+mkdir -p "$dir/Frameworks"
+cp -R .build/window-size/Release-iphonesimulator/ios_system.framework "$dir/Frameworks/"
+plutil -create xml1 "$dir/commandDictionary.plist"
+plutil -insert env-reader -json '["MAIN","environment_reader","","none"]' "$dir/commandDictionary.plist"
+plutil -insert env-writer -json '["MAIN","environment_writer","","none"]' "$dir/commandDictionary.plist"
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -Wall -Wextra -Werror -fobjc-arc -Wl,-export_dynamic -I . -I ios_system -F "$dir/Frameworks" -framework ios_system -framework Foundation -Wl,-rpath,@executable_path/Frameworks tests/pipeline-environment.m -o "$dir/probe"
+xcrun simctl spawn "$SIMULATOR_UDID" "$dir/probe"
+```
