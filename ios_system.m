@@ -5759,8 +5759,8 @@ int ios_system(const char* inputCmd) {
                         char suffix[2];
                         suffix[0] = 'A' + (numInterpreter - 1);
                         suffix[1] = 0;
-                        commandName = [@"ssh_cmd" stringByAppendingString: [NSString stringWithCString: suffix encoding:NSUTF8StringEncoding]];
-                        libraryName = [libraryName stringByReplacingOccurrencesOfString:@"ssh_cmd" withString:commandName];
+                        NSString *sshLibrary = [@"ssh_cmd" stringByAppendingString: [NSString stringWithCString: suffix encoding:NSUTF8StringEncoding]];
+                        libraryName = [libraryName stringByReplacingOccurrencesOfString:@"ssh_cmd" withString:sshLibrary];
                     }
                 }
             } else if ([commandName isEqualToString: @"curl"]) {

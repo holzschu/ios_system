@@ -39,10 +39,15 @@ int main(int argc, char **argv) {
         const char *argument = strcmp(client, "ssh") ? "-y" : "-V";
         char command[128];
         int expected = 1;
+        int input[2] = {-1, -1};
         if (!strcmp(argv[2], "foreground")) snprintf(command, sizeof(command), "%s %s", client, argument);
         else if (!strcmp(argv[2], "stdout-file")) snprintf(command, sizeof(command), "%s %s > /dev/null", client, argument);
         else if (!strcmp(argv[2], "pipe")) {
-            snprintf(command, sizeof(command), "echo yes | %s %s", client, argument);
+            // A pipeline can report the producer's status. Feed SSH directly
+            // so the exit status below belongs to the rejected worker request.
+            if (pipe(input) || write(input[1], "yes\n", 4) != 4) return 66;
+            close(input[1]);
+            snprintf(command, sizeof(command), "%s %s < /dev/fd/%d", client, argument, input[0]);
             expected = 0;
         } else if (!strcmp(argv[2], "stdin-file")) {
             snprintf(command, sizeof(command), "%s %s < /dev/null", client, argument);
@@ -62,6 +67,10 @@ int main(int argc, char **argv) {
         ios_setenv("ASHELL_WORKER_COMMANDS", client, 1);
         joinMainThread = true;
         BOOL passed = expect_tty(command, expected);
+        // The second ssh selects the alternate framework but still requires a worker.
+        if (passed && !strcmp(client, "ssh") && !strcmp(argv[2], "foreground"))
+            passed = expect_tty(command, expected);
+        if (input[0] >= 0) close(input[0]);
         ios_closeSession(session);
         fprintf(stderr, "STOCK_SSH_WORKER_TTY_%s\n", passed ? "PASS" : "FAIL");
         return passed ? 0 : 1;
