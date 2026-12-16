@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: 0BSD
+#import "ios_system.h"
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int (*stage)(const char *, char *const [], char *const [], const int *, int);
+extern int ios_execv_async(const char *, char *const []);
+static bool ordinary, useImage, shared, sibling, overlap;
+static struct sigaction sourceAction;
+static const char *target = "exec-target";
+static dispatch_semaphore_t staged, resumeSource, holding, finish;
+
+int exec_hold(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    dispatch_semaphore_signal(holding);
+    dispatch_semaphore_wait(finish, DISPATCH_TIME_FOREVER);
+    return 0;
+}
+
+static int launchHold(void) {
+    char *args[] = {"image-hold", NULL};
+    pid_t pid = ios_fork();
+    if (pid < 0 || ios_execv_async(args[0], args)) return -1;
+    dispatch_semaphore_wait(holding, DISPATCH_TIME_FOREVER);
+    return pid;
+}
+
+static pid_t root;
+static pthread_t caller;
+static int output[2], directory, calls, disconnected[2];
+static volatile sig_atomic_t brokenPipe;
+static void handlePipe(int sig) { brokenPipe = sig; }
+static char *const args[] = {"alias", "", "two words; $HOME", NULL};
+static char *const env[] = {"REPLACEMENT=after", NULL};
+
+int exec_target(int argc, char **argv) {
+    calls++;
+    if (useImage) {
+        struct sigaction action;
+        if (sigaction(SIGUSR1, NULL, &action) ||
+            action.sa_handler != (shared ? sourceAction.sa_handler : SIG_IGN)) return 88;
+    }
+    if (overlap) {
+        dispatch_semaphore_signal(staged);
+        dispatch_semaphore_wait(resumeSource, DISPATCH_TIME_FOREVER);
+        if (ios_currentPid() == root) return 92;
+    }
+    if (ios_commandPid() != root || !pthread_equal(caller, pthread_self()) || ios_is_registered_worker_root() == ordinary) return 41;
+    if (argc != 3 || argv[argc]) return 42;
+    for (int i = 0; i < argc; ++i) if (strcmp(argv[i], args[i])) return 43;
+    if (!ios_getenv("REPLACEMENT") || strcmp(ios_getenv("REPLACEMENT"), "after") || ios_getenv("OLD_IMAGE")) return 44;
+    if (access("witness", F_OK)) return 45;
+    argv[0] = argv[1];
+    fputs("replaced", thread_stdout);
+    if (signal(SIGPIPE, handlePipe) == SIG_ERR) return 76;
+    if (setvbuf(thread_stderr, NULL, _IOFBF, 4096)) return 46;
+    fputs("buffered until cleanup", thread_stderr);
+    return 17;
+}
+
+int exec_source(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    if (useImage && (sigaction(SIGUSR1, NULL, &sourceAction) ||
+                     sourceAction.sa_handler == SIG_IGN || sourceAction.sa_handler == SIG_DFL)) return 84;
+    caller = pthread_self();
+    int streams[] = {STDIN_FILENO, output[1], disconnected[1]};
+    if (ordinary && ios_stage_registered_worker_exec("exec-target", args, env, streams, directory) != ESRCH) return 81;
+    if (stage("./exec-target", args, env, streams, directory) != ENOENT) return 31;
+    if (stage("exec-missing", args, env, streams, directory) != ENOENT) return 32;
+    int bad[] = {STDIN_FILENO, output[1], -1};
+    if (stage("exec-target", args, env, bad, directory) != EBADF) return 33;
+    // The read end passes F_GETFD. Opening it for stderr fails after stdout
+    // has been duplicated, so this also exercises cleanup on refusal.
+    bad[2] = output[0];
+    if (!stage("exec-target", args, env, bad, directory)) return 80;
+    if (fcntl(output[1], F_GETNOSIGPIPE) != 0) return 78;
+    if (calls || !ios_getenv("OLD_IMAGE")) return 34;
+    int error = stage(target, args, env, streams, directory);
+    if (error) { fprintf(stderr, "stage: %d\n", error); return 35; }
+    if (calls || stage("exec-target", args, env, streams, directory) != EBUSY) return 36;
+    if (sibling) {
+        dispatch_semaphore_signal(staged);
+        dispatch_semaphore_wait(resumeSource, DISPATCH_TIME_FOREVER);
+    }
+    // The engine unwinds to the registered root before the new image enters.
+    return 99;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        alarm(15);
+        const char *mode = argc > 1 ? argv[1] : "";
+        ordinary = argc == 2;
+        shared = !strcmp(mode, "shared");
+        sibling = !strcmp(mode, "sibling");
+        overlap = !strcmp(mode, "overlap");
+        useImage = shared || !strcmp(mode, "framework") || !strcmp(mode, "main");
+        if (shared || !strcmp(mode, "framework")) target = "image-target";
+        if (signal(SIGUSR1, SIG_IGN) == SIG_ERR) return 82;
+        staged = dispatch_semaphore_create(0);
+        resumeSource = dispatch_semaphore_create(0);
+        holding = dispatch_semaphore_create(0);
+        finish = dispatch_semaphore_create(0);
+        stage = dlsym(RTLD_DEFAULT, ordinary ? "ios_stage_command_exec" : "ios_stage_registered_worker_exec");
+        if (!stage) { fputs("exec API unavailable\n", stderr); return 66; }
+        replaceCommand(@"exec-source", @"exec_source", false);
+        replaceCommand(@"exec-target", @"exec_target", false);
+        initializeEnvironment();
+        ios_switchSession("registered-worker-exec");
+        ios_setStreams(stdin, stdout, stderr);
+        thread_stdin = stdin;
+        thread_stdout = stdout;
+        thread_stderr = stderr;
+        joinMainThread = false;
+        if (setenv("OLD_IMAGE", "before", 1) || pipe(output)) return 67;
+        NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        if (![[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:nil]) return 68;
+        directory = open(dir.fileSystemRepresentation, O_DIRECTORY | O_RDONLY);
+        int fd = openat(directory, "witness", O_CREAT | O_WRONLY, 0600);
+        if (fd < 0) return 69;
+        close(fd);
+        int streams[] = {STDIN_FILENO, output[1], STDERR_FILENO};
+        if (stage("exec-target", args, env, streams, directory) != ESRCH) return 70;
+        if (pipe(disconnected) || close(disconnected[0])) return 75;
+        pid_t holder = shared ? launchHold() : -1;
+        if (shared && holder < 0) return 83;
+        root = ios_fork();
+        char *source[] = {useImage ? "image-source" : "exec-source", NULL};
+        if (root < 0 || (ordinary ? ios_execv_async(source[0], source)
+                                   : ios_start_registered_worker_root("exec-source", args))) return 71;
+        int status = -1;
+        if (sibling || overlap) {
+            // Claim the current PID just before dispatch or while the replacement is live.
+            dispatch_semaphore_wait(staged, DISPATCH_TIME_FOREVER);
+            holder = launchHold();
+            if (holder < 0) return 90;
+            dispatch_semaphore_signal(resumeSource);
+        }
+        if (sibling) {
+            if (ios_full_waitpid(root, &status, 0) != root || !WIFEXITED(status) ||
+                WEXITSTATUS(status) != 126 || calls || !access("witness", F_OK)) return 91;
+            dispatch_semaphore_signal(finish);
+            ios_waitpid(holder);
+            unlinkat(directory, "witness", 0);
+            close(directory);
+            rmdir(dir.fileSystemRepresentation);
+            puts("exec refused after PID change: PASS");
+            return 0;
+        }
+        if (ios_full_waitpid(root, &status, 0) != root || !WIFEXITED(status) || WEXITSTATUS(status) != 17 || calls != 1) {
+            fprintf(stderr, "root status=%d calls=%d\n", status, calls);
+            return 72;
+        }
+        if (shared || overlap) {
+            dispatch_semaphore_signal(finish);
+            ios_waitpid(holder);
+        }
+        if (useImage) {
+            struct sigaction action;
+            if (sigaction(SIGUSR1, NULL, &action) || action.sa_handler != SIG_IGN) return 89;
+        }
+        if (fcntl(output[1], F_GETNOSIGPIPE) != 0 || fcntl(disconnected[1], F_GETNOSIGPIPE) != 0) return 79;
+        if (close(output[1]) || fcntl(output[0], F_SETFL, O_NONBLOCK)) return 73;
+        char data[10] = {0};
+        if (read(output[0], data, sizeof(data)) != 8 || strcmp(data, "replaced") || read(output[0], data, 1) != 0) return 74;
+        close(output[0]);
+        close(disconnected[1]);
+        if (brokenPipe) { fputs("SIGPIPE during cleanup\n", stderr); return 77; }
+        unlinkat(directory, "witness", 0);
+        close(directory);
+        rmdir(dir.fileSystemRepresentation);
+        puts(ordinary ? "command exec: PASS" : "registered worker exec: PASS");
+    }
+    return 0;
+}

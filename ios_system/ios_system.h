@@ -1,3 +1,4 @@
+#include "ios_spawn.h"
 //
 //  ios_system.h
 //  ios_system
@@ -39,6 +40,9 @@ extern int ios_system(const char* inputCmd); // execute this command (executable
 extern FILE *ios_popen(const char *command, const char *type); // Execute this command and pipe the result
 extern int ios_kill(void); // kill the current running command
 extern int ios_killpid(pid_t pid, int sig); // kill the current running command
+// Cancel a direct command with status 130; worker proxies retain their own status handling.
+// Return ESRCH if absent. Does not deliver SIGINT handlers.
+extern int ios_interruptpid(pid_t pid);
 extern int chdir(const char* path);
 
 extern int ios_isatty(int fd); // test whether a file descriptor refers to a terminal
@@ -48,12 +52,17 @@ extern void ios_storeThreadId(pthread_t thread);
 extern void ios_releaseThread(pthread_t thread);
 extern void ios_releaseThreadId(pid_t pid);
 extern pid_t ios_currentPid(void);
+// The command running on the calling thread, or -1 outside a command.
+extern pid_t ios_commandPid(void);
 extern int ios_getCommandStatus(void);
 extern const char* ios_progname(void);
 extern char * ios_getenv(const char *name);
 extern int ios_setenv(const char* variableName, const char* value, int overwrite);
 int ios_unsetenv(const char* variableName);
 extern char** environmentVariables(pid_t pid);
+// Borrow the ordinary command environment until mutation or exit.
+// Unregistered callers and worker tokens use the current PID as before.
+extern char **ios_commandEnvironment(void);
 extern NSArray* environmentAsArray(void);
 extern void storeEnvironment(char* envp[]);
 extern pid_t ios_fork(void);
@@ -96,6 +105,11 @@ int ashell_cancel_owned_streams(void *registration);
 // Serialize wait/unregister with other operations on the same registration.
 void ashell_unregister_owned_streams(void **registration);
 extern void ios_settty(FILE* _tty);
+extern void ios_setCommandTTY(FILE* tty);
+extern int ios_getCommandTTY(void);
+// Borrow both streams until the caller clears the registration before closing them.
+extern void ios_setSplitCommandTTY(FILE* input, FILE* output);
+extern int ios_getSplitCommandTTYInput(void);
 // Preserve the UI terminal default; native jobs opt into actual descriptor checks.
 extern void ios_useNativeTTY(bool enabled);
 extern int ios_getstdin(void);

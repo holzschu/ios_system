@@ -1,0 +1,818 @@
+--- a/includes.h
++++ b/includes.h
+@@ -181,4 +181,8 @@
+ 
+ #include "entropy.h"
+ 
++#ifdef ASHELL_OPENSSH
++#include "ashell-ssh.h"
++#endif
++
+ #endif /* INCLUDES_H */
+--- a/log.c
++++ b/log.c
+@@ -56,7 +56,7 @@
+ 
+ static LogLevel log_level = SYSLOG_LEVEL_INFO;
+ static int log_on_stderr = 1;
+-static int log_stderr_fd = STDERR_FILENO;
++static int log_stderr_fd = 2;
+ static int log_facility = LOG_AUTH;
+ static const char *argv0;
+ static log_handler_fn *log_handler;
+@@ -198,6 +198,10 @@
+ 	struct syslog_data sdata = SYSLOG_DATA_INIT;
+ #endif
+ 
++
++#ifdef ASHELL_OPENSSH
++	log_stderr_fd = STDERR_FILENO;
++#endif
+ 	argv0 = av0;
+ 
+ 	if (log_change_level(level) != 0) {
+--- a/ssh.c
++++ b/ssh.c
+@@ -42,6 +42,10 @@
+ 
+ #include "includes.h"
+ 
++#ifdef ASHELL_OPENSSH
++#define main ashell_ssh_main
++#endif
++
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -102,9 +106,12 @@
+ #endif
+ 
+ extern char *__progname;
++#ifdef ASHELL_OPENSSH
++extern __thread struct ssh *ashell_cleanup_ssh;
++#endif
+ 
+ /* Saves a copy of argv for setproctitle emulation */
+-#ifndef HAVE_SETPROCTITLE
++#if !defined(HAVE_SETPROCTITLE) && !defined(ASHELL_OPENSSH)
+ static char **saved_av;
+ #endif
+ 
+@@ -643,11 +650,13 @@
+ 	 * Discard other fds that are hanging around. These can cause problem
+ 	 * with backgrounded ssh processes started by ControlPersist.
+ 	 */
++#ifndef ASHELL_OPENSSH
+ 	closefrom(STDERR_FILENO + 1);
++#endif
+ 
+ 	__progname = ssh_get_progname(av[0]);
+ 
+-#ifndef HAVE_SETPROCTITLE
++#if !defined(HAVE_SETPROCTITLE) && !defined(ASHELL_OPENSSH)
+ 	/* Prepare for later setproctitle emulation */
+ 	/* Save argv so it isn't clobbered by setproctitle() emulation */
+ 	saved_av = xcalloc(ac + 1, sizeof(*saved_av));
+@@ -691,6 +700,9 @@
+ 	if ((ssh = ssh_alloc_session_state()) == NULL)
+ 		fatal("Couldn't allocate session state");
+ 	channel_init_channels(ssh);
++#ifdef ASHELL_OPENSSH
++	ashell_cleanup_ssh = ssh;
++#endif
+ 
+ 	/* Parse command-line arguments. */
+ 	args = argv_assemble(ac, av); /* logged later */
+@@ -1833,6 +1845,9 @@
+ 		freeaddrinfo(addrs);
+ 	exit_status = ssh_session2(ssh, cinfo);
+ 	ssh_conn_info_free(cinfo);
++#ifdef ASHELL_OPENSSH
++	ashell_cleanup_ssh = NULL;
++#endif
+ 	channel_free_channels(ssh);
+ 	ssh_packet_free(ssh);
+ 	pwfree(pw);
+--- a/ssh-keygen.c
++++ b/ssh-keygen.c
+@@ -14,6 +14,10 @@
+ 
+ #include "includes.h"
+ 
++#ifdef ASHELL_OPENSSH
++#define main ashell_ssh_keygen_main
++#endif
++
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -289,6 +293,21 @@
+ 	have_identity = 1;
+ }
+ 
++static char *
++keygen_read_passphrase(const char *prompt)
++{
++#ifdef ASHELL_OPENSSH
++	char *pass = read_passphrase(prompt, RP_ASHELL_SECRET | RP_ALLOW_EOF);
++
++	/* Missing input must not silently create or save an unencrypted key. */
++	if (pass == NULL)
++		fatal("Could not read passphrase");
++	return pass;
++#else
++	return read_passphrase(prompt, RP_ALLOW_STDIN);
++#endif
++}
++
+ static struct sshkey *
+ load_identity(const char *filename, char **commentp)
+ {
+@@ -306,7 +325,7 @@
+ 		pass = xstrdup(identity_passphrase);
+ 	else {
+ 		xasprintf(&prompt, "Enter passphrase for \"%s\": ", filename);
+-		pass = read_passphrase(prompt, RP_ALLOW_STDIN);
++		pass = keygen_read_passphrase(prompt);
+ 		free(prompt);
+ 	}
+ 	r = sshkey_load_private(filename, pass, &prv, commentp);
+@@ -1408,8 +1427,7 @@
+ 			old_passphrase = xstrdup(identity_passphrase);
+ 		else
+ 			old_passphrase =
+-			    read_passphrase("Enter old passphrase: ",
+-			    RP_ALLOW_STDIN);
++			    keygen_read_passphrase("Enter old passphrase: ");
+ 		r = sshkey_load_private(identity_file, old_passphrase,
+ 		    &private, &comment);
+ 		freezero(old_passphrase, strlen(old_passphrase));
+@@ -1460,10 +1478,9 @@
+ 		passphrase2 = NULL;
+ 	} else {
+ 		passphrase1 =
+-			read_passphrase("Enter new passphrase (empty for no "
+-			    "passphrase): ", RP_ALLOW_STDIN);
+-		passphrase2 = read_passphrase("Enter same passphrase again: ",
+-		    RP_ALLOW_STDIN);
++			keygen_read_passphrase("Enter new passphrase (empty for no "
++			    "passphrase): ");
++		passphrase2 = keygen_read_passphrase("Enter same passphrase again: ");
+ 
+ 		/* Verify that they are the same. */
+ 		if (strcmp(passphrase1, passphrase2) != 0) {
+@@ -1561,8 +1578,7 @@
+ 		else if (identity_new_passphrase)
+ 			passphrase = xstrdup(identity_new_passphrase);
+ 		else
+-			passphrase = read_passphrase("Enter passphrase: ",
+-			    RP_ALLOW_STDIN);
++			passphrase = keygen_read_passphrase("Enter passphrase: ");
+ 		/* Try to load using the passphrase. */
+ 		if ((r = sshkey_load_private(identity_file, passphrase,
+ 		    &private, &comment)) != 0) {
+@@ -1823,8 +1839,7 @@
+ 		ca = load_identity(tmp, NULL);
+ 		if (sshkey_is_sk(ca) &&
+ 		    (ca->sk_flags & SSH_SK_USER_VERIFICATION_REQD)) {
+-			if ((pin = read_passphrase("Enter PIN for CA key: ",
+-			    RP_ALLOW_STDIN)) == NULL)
++			if ((pin = keygen_read_passphrase("Enter PIN for CA key: ")) == NULL)
+ 				fatal_f("couldn't read PIN");
+ 		}
+ 	}
+@@ -2612,8 +2627,7 @@
+ 		if ((signkey->sk_flags & SSH_SK_USER_VERIFICATION_REQD)) {
+ 			xasprintf(&prompt, "Enter PIN for %s key: ",
+ 			    sshkey_type(signkey));
+-			if ((pin = read_passphrase(prompt,
+-			    RP_ALLOW_STDIN)) == NULL)
++			if ((pin = keygen_read_passphrase(prompt)) == NULL)
+ 				fatal_f("couldn't read PIN");
+ 		}
+ 		if ((signkey->sk_flags & SSH_SK_USER_PRESENCE_REQD)) {
+@@ -3096,8 +3110,8 @@
+ 	char *passphrase1, *passphrase2;
+ 
+ 	for (;;) {
+-		passphrase1 = read_passphrase(prompt1, RP_ALLOW_STDIN);
+-		passphrase2 = read_passphrase(prompt2, RP_ALLOW_STDIN);
++		passphrase1 = keygen_read_passphrase(prompt1);
++		passphrase2 = keygen_read_passphrase(prompt2);
+ 		if (strcmp(passphrase1, passphrase2) == 0) {
+ 			freezero(passphrase2, strlen(passphrase2));
+ 			return passphrase1;
+@@ -3183,7 +3197,7 @@
+ 	if (skprovider == NULL)
+ 		fatal("Cannot download keys without provider");
+ 
+-	pin = read_passphrase("Enter PIN for authenticator: ", RP_ALLOW_STDIN);
++	pin = keygen_read_passphrase("Enter PIN for authenticator: ");
+ 	if (!quiet) {
+ 		printf("You may need to touch your authenticator "
+ 		    "to authorize key download.\n");
+@@ -3916,8 +3930,8 @@
+ 			}
+ 			if (++i >= 3)
+ 				fatal("Too many incorrect PINs");
+-			passphrase = read_passphrase("Enter PIN for "
+-			    "authenticator: ", RP_ALLOW_STDIN);
++			passphrase = keygen_read_passphrase("Enter PIN for "
++			    "authenticator: ");
+ 		}
+ 		if (passphrase != NULL) {
+ 			freezero(passphrase, strlen(passphrase));
+--- a/sftp.c
++++ b/sftp.c
+@@ -16,6 +16,10 @@
+  */
+ 
+ #include "includes.h"
++
++#ifdef ASHELL_OPENSSH
++#define main ashell_sftp_main
++#endif
+ 
+ #include <sys/types.h>
+ #include <sys/ioctl.h>
+@@ -323,6 +327,47 @@
+ 	if ((shell = getenv("SHELL")) == NULL || *shell == '\0')
+ 		shell = _PATH_BSHELL;
+ 
++#ifdef ASHELL_OPENSSH
++	{
++		/* sftp runs as a thread and cannot fork. Run the command in a
++		 * worker through the a-Shell sh, as for ProxyCommand. */
++		char *argv[] = { "sh", "-c", (char *)args, NULL };
++		int input = STDIN_FILENO, r;
++
++		if (args == NULL) {
++			/* Without -c, a-Shell runs dash, which cannot leave a
++			 * worker with exit, and Ctrl-D would end sftp too. */
++			error("Interactive local shell is not available; use !command");
++			return;
++		}
++		debug3("Executing sh -c \"%s\"", args);
++		/* Do not make local commands in a batch wait for terminal input. */
++		if (batchmode) {
++			input = open(_PATH_DEVNULL, O_RDONLY);
++			if (input >= 0 && input < 3) {
++				/* The spawn bridge treats 0-2 as thread streams. */
++				int fd = fcntl(input, F_DUPFD, 3);
++				r = errno;
++				close(input);
++				input = fd;
++				errno = r;
++			}
++			if (input == -1) {
++				error("Couldn't prepare local command stdin: %s", strerror(errno));
++				return;
++			}
++		}
++		r = ashell_ssh_spawn_using(argv[0], argv, input, STDOUT_FILENO, &pid,
++		    batchmode ? ios_posix_spawn : ios_spawn_sftp_escape);
++		if (batchmode)
++			close(input);
++		if (r != 0) {
++			error("Couldn't run local command: %s", r == ENOSPC ?
++			    "all shell workers are in use" : strerror(r));
++			return;
++		}
++	}
++#else
+ 	if ((pid = fork()) == -1)
+ 		fatal("Couldn't fork: %s", strerror(errno));
+ 
+@@ -338,6 +383,7 @@
+ 		    strerror(errno));
+ 		_exit(1);
+ 	}
++#endif
+ 	while (waitpid(pid, &status, 0) == -1)
+ 		if (errno != EINTR)
+ 			fatal("Couldn't wait for child: %s", strerror(errno));
+@@ -2355,6 +2401,11 @@
+ 
+ 	setvbuf(stdout, NULL, _IOLBF, 0);
++#ifdef ASHELL_OPENSSH
++	/* Leave any input after a local escape's EOF in the shared stream. */
++	setvbuf(infile, NULL, infile == stdin ? _IONBF : _IOLBF, 0);
++#else
+ 	setvbuf(infile, NULL, _IOLBF, 0);
++#endif
+ 
+ 	interactive = !batchmode && isatty(STDIN_FILENO);
+ 	err = 0;
+@@ -2374,7 +2425,24 @@
+ 				printf("sftp> ");
+ 				fflush(stdout);
+ 			}
+-			if (fgets(cmd, sizeof(cmd), infile) == NULL) {
++			char *line;
++#ifdef ASHELL_OPENSSH
++			if (infile == stdin) {
++				size_t used = 0;
++				int c = EOF;
++				while (used < sizeof(cmd) - 1 &&
++				    (c = getc(infile)) != EOF && c != '\004') {
++					cmd[used++] = (char)c;
++					if (c == '\n')
++						break;
++				}
++				cmd[used] = '\0';
++				/* With no escape, Ctrl-D still ends SFTP input. */
++				line = used == 0 || c == '\004' ? NULL : cmd;
++			} else
++#endif
++				line = fgets(cmd, sizeof(cmd), infile);
++			if (line == NULL) {
+ 				if (interactive)
+ 					printf("\n");
+ 				if (interrupted)
+@@ -2431,6 +2499,25 @@
+ static void
+ connect_to_server(char *path, char **args, int *in, int *out)
+ {
++#ifdef ASHELL_OPENSSH
++
++    int pair[2], error, output;
++    pid_t child;
++    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1) fatal("socketpair: %s", strerror(errno));
++    output = dup(pair[0]);
++    if (output == -1) {
++        error = errno;
++        close(pair[0]); close(pair[1]);
++        fatal("dup: %s", strerror(error));
++    }
++    error = ashell_ssh_spawn_transfer(path, _PATH_SSH_PROGRAM, args, pair[1], pair[1], &child);
++    close(pair[1]);
++    if (error) { close(pair[0]); close(output); fatal("spawn: %s", strerror(error)); }
++    sshpid = child;
++    *in = pair[0]; *out = output;
++
++#else
++
+ 	int c_in, c_out;
+ #ifdef USE_PIPES
+ 	int pin[2], pout[2];
+@@ -2488,6 +2556,8 @@
+ 	ssh_signal(SIGCHLD, sigchld_handler);
+ 	close(c_in);
+ 	close(c_out);
++
++#endif
+ }
+ 
+ static void
+--- a/scp.c
++++ b/scp.c
+@@ -73,6 +73,10 @@
+ 
+ #include "includes.h"
+ 
++#ifdef ASHELL_OPENSSH
++#define main ashell_scp_main
++#endif
++
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <sys/time.h>
+@@ -260,6 +264,38 @@
+ do_cmd(char *program, char *host, char *remuser, int port, int subsystem,
+     char *cmd, int *fdin, int *fdout, pid_t *pid)
+ {
++#ifdef ASHELL_OPENSSH
++
++    int pair[2], output, error;
++    arglist child = {0};
++    for (u_int i = 0; i < args.num; i++)
++        addargs(&child, "%s", args.list[i]);
++    if (port == -1) port = sshport;
++    replacearg(&child, 0, "%s", program);
++    if (port != -1) addargs(&child, "-p%d", port);
++    if (remuser != NULL) { addargs(&child, "-l"); addargs(&child, "%s", remuser); }
++    if (subsystem) addargs(&child, "-s");
++    addargs(&child, "--"); addargs(&child, "%s", host); addargs(&child, "%s", cmd);
++    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1) {
++        freeargs(&child);
++        return -1;
++    }
++    output = dup(pair[1]);
++    if (output == -1) {
++        error = errno;
++        close(pair[0]); close(pair[1]); freeargs(&child);
++        errno = error;
++        return -1;
++    }
++    error = ashell_ssh_spawn_transfer(program, _PATH_SSH_PROGRAM, child.list, pair[0], pair[0], pid);
++    close(pair[0]);
++    freeargs(&child);
++    if (error) { close(pair[1]); close(output); errno = error; return -1; }
++    *fdin = pair[1]; *fdout = output;
++    return 0;
++
++#else
++
+ #ifdef USE_PIPES
+ 	int pin[2], pout[2];
+ #else
+@@ -349,6 +385,8 @@
+ 		ssh_signal(SIGHUP, killchild);
+ 		return 0;
+ 	}
++
++#endif
+ }
+ 
+ /*
+@@ -1275,6 +1313,15 @@
+ 			(void) close(remin);
+ 			(void) close(remout);
+ 			remin = remout = -1;
++#ifdef ASHELL_OPENSSH
++			/* Reap this transport before admitting the next isolated worker. */
++			int status;
++			if (waitpid(do_cmd_pid, &status, 0) == -1)
++				++errs;
++			else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
++				++errs;
++			do_cmd_pid = -1;
++#endif
+ 			continue;
+ 		}
+ 		/* SCP */
+--- a/misc.h
++++ b/misc.h
+@@ -255,6 +255,10 @@
+ #define RP_ALLOW_STDIN		0x0002
+ #define RP_ALLOW_EOF		0x0004
+ #define RP_USE_ASKPASS		0x0008
++#ifdef ASHELL_OPENSSH
++#define RP_HOSTKEY_CONFIRM	0x0010
++#define RP_ASHELL_SECRET	0x0020
++#endif
+ 
+ struct notifier_ctx;
+ 
+--- a/readpass.c
++++ b/readpass.c
+@@ -110,6 +110,105 @@
+ /* private/internal read_passphrase flags */
+ #define RP_ASK_PERMISSION	0x8000 /* pass hint to askpass for confirm UI */
+ 
++#ifdef ASHELL_OPENSSH
++/* Per command thread; CR finishes immediately on a CR-only terminal. */
++static __thread int ashell_skip_secret_lf;
++
++/* Read secrets only from the echo-free foreground virtual terminal, not
++ * a kernel tty or redirected stdin. Echo only for prompts that ask for it. */
++static char *
++ashell_read_secret(const char *prompt, char *buf, size_t size, int echo)
++{
++	struct stat st;
++	size_t len = 0;
++	int c, rejected = 0;
++	char *secret = NULL;
++	FILE *input = ios_getSecretInput();
++
++	if (input == NULL && isatty(STDIN_FILENO))
++		input = stdin;
++	if (input == NULL || fstat(fileno(input), &st) == -1 ||
++	    !(S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode)))
++		return NULL;
++	if (fputs(prompt, stderr) == EOF || fflush(stderr) == EOF)
++		return NULL;
++	c = fgetc(input);
++	/* Consume a possible CRLF tail only when the next read is needed. */
++	if (ashell_skip_secret_lf && c == '\n')
++		c = fgetc(input);
++	ashell_skip_secret_lf = 0;
++	for (; c != EOF && c != '\r' && c != '\n'; c = fgetc(input)) {
++		if (rejected)
++			continue;
++		if (c == '\b' || c == 0x7f) {
++			if (len == 0)
++				continue;
++			/* Delete a UTF-8 code point, not just its last byte. */
++			while (--len > 0 && ((unsigned char)buf[len] & 0xc0) == 0x80)
++				continue;
++			if (echo)
++				fputs("\b \b", stderr);
++		} else {
++			if (c < ' ' || len == size - 1) {
++				/* A later prompt must not consume this line's suffix. */
++				explicit_bzero(buf, size);
++				rejected = 1;
++			} else {
++				buf[len++] = c;
++				if (echo)
++					fputc(c, stderr);
++			}
++		}
++		if (echo)
++			fflush(stderr);
++	}
++	ashell_skip_secret_lf = c == '\r';
++	if (!rejected && c != EOF) {
++		buf[len] = '\0';
++		secret = xstrdup(buf);
++	}
++	explicit_bzero(buf, size);
++	if (fputs("\r\n", stderr) == EOF || fflush(stderr) == EOF) {
++		freezero(secret, len);
++		return NULL;
++	}
++	return secret;
++}
++
++/* The a-Shell virtual terminal sends Return as CR and does not echo input. */
++static char *
++ashell_read_confirmation(const char *prompt, char *buf, size_t size)
++{
++	size_t len = 0;
++	int c;
++
++	if (fputs(prompt, stderr) == EOF || fflush(stderr) == EOF)
++		return NULL;
++	while ((c = fgetc(stdin)) != '\r' && c != '\n') {
++		if (c == '\b' || c == 0x7f) {
++			if (len == 0)
++				continue;
++			len--;
++			if (fputs("\b \b", stderr) == EOF)
++				return NULL;
++		} else {
++			/* EOF, control keys, and incomplete or oversized replies decline. */
++			if (c < ' ' || c > '~' || len == size - 1)
++				return NULL;
++			buf[len++] = c;
++			if (fputc(c, stderr) == EOF)
++				return NULL;
++		}
++		if (fflush(stderr) == EOF)
++			return NULL;
++	}
++	if (fputs("\r\n", stderr) == EOF || fflush(stderr) == EOF)
++		return NULL;
++	buf[len] = '\0';
++	return xstrdup(buf);
++}
++#endif
++
+ /*
+  * Reads a passphrase from /dev/tty with echo turned off/on.  Returns the
+  * passphrase (allocated with xmalloc).  Exits if EOF is encountered. If
+@@ -121,6 +220,9 @@
+ {
+ 	char cr = '\r', *askpass = NULL, *ret, buf[1024];
+ 	int rppflags, ttyfd, use_askpass = 0, allow_askpass = 0;
++#ifdef ASHELL_OPENSSH
++	int tty_errno = 0;
++#endif
+ 	const char *askpass_hint = NULL;
+ 	const char *s;
+ 
+@@ -142,6 +244,11 @@
+ 		debug_f("requested to askpass");
+ 	else if (flags & RP_USE_ASKPASS)
+ 		use_askpass = 1;
++#ifdef ASHELL_OPENSSH
++	/* No controlling kernel tty in an a-Shell worker. Keep askpass first. */
++	else if (flags & RP_ASHELL_SECRET)
++		use_askpass = 1;
++#endif
+ 	else if (flags & RP_ALLOW_STDIN) {
+ 		if (!isatty(STDIN_FILENO)) {
+ 			debug_f("stdin is not a tty");
+@@ -160,6 +267,9 @@
+ 			(void)write(ttyfd, &cr, 1);
+ 			close(ttyfd);
+ 		} else {
++#ifdef ASHELL_OPENSSH
++			tty_errno = errno;
++#endif
+ 			debug_f("can't open %s: %s", _PATH_TTY,
+ 			    strerror(errno));
+ 			use_askpass = 1;
+@@ -182,6 +292,24 @@
+ 		return ret;
+ 	}
+ 
++#ifdef ASHELL_OPENSSH
++	if (flags & RP_ASHELL_SECRET) {
++		ret = ashell_read_secret(prompt, buf, sizeof buf,
++		    (flags & RP_ECHO) != 0);
++		if (ret == NULL && !(flags & RP_ALLOW_EOF))
++			return xstrdup("");
++		return ret;
++	}
++	/* A sandboxed worker can get EPERM instead of ENXIO for /dev/tty. */
++	if ((flags & RP_HOSTKEY_CONFIRM) &&
++	    (tty_errno == ENXIO || tty_errno == EPERM)) {
++		/* A jump worker's stdin carries SSH packets, not terminal input. */
++		if (ios_getSecretInput() != NULL)
++			return ashell_read_secret(prompt, buf, sizeof buf, 1);
++		if (isatty(STDIN_FILENO))
++			return ashell_read_confirmation(prompt, buf, sizeof buf);
++	}
++#endif
+ 	if (readpassphrase(prompt, buf, sizeof buf, rppflags) == NULL) {
+ 		if (flags & RP_ALLOW_EOF)
+ 			return NULL;
+--- a/sshconnect.c
++++ b/sshconnect.c
+@@ -123,7 +123,12 @@
+ 	    options.host_key_alias : host_arg;
+ 
+ 	snprintf(strport, sizeof strport, "%d", port);
++#ifdef ASHELL_OPENSSH
++	/* The a-Shell sh has no exec builtin; the worker runs the command. */
++	tmp = xstrdup(proxy_command);
++#else
+ 	xasprintf(&tmp, "exec %s", proxy_command);
++#endif
+ 	ret = percent_expand(tmp,
+ 	    "h", host,
+ 	    "k", keyalias,
+@@ -233,6 +238,54 @@
+ 	if ((shell = getenv("SHELL")) == NULL || *shell == '\0')
+ 		shell = _PATH_BSHELL;
+ 
++#ifdef ASHELL_OPENSSH
++	{
++		/* Run the proxy in its own isolated worker over one socket. */
++		char *shell_argv[] = { "sh", "-c", NULL, NULL }, **argv;
++		int pair[2], output, error, argc = 0;
++
++		command_string = expand_proxy_command(proxy_command,
++		    options.user, host, host_arg, port);
++		debug("Executing proxy command: %.500s", command_string);
++		if (options.jump_host != NULL) {
++			/* ssh.c built this ProxyJump command. Each hop runs its ssh
++			 * as the worker root rather than holding a shell worker too. */
++			if (argv_split(command_string, &argc, &argv, 0) != 0 ||
++			    argc == 0)
++				fatal("Invalid ProxyJump command: %.500s",
++				    command_string);
++		} else {
++			shell_argv[2] = command_string;
++			argv = shell_argv;
++		}
++		if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == -1)
++			fatal("socketpair: %s", strerror(errno));
++		if ((output = dup(pair[0])) == -1) {
++			error = errno;
++			close(pair[0]);
++			close(pair[1]);
++			fatal("dup: %s", strerror(error));
++		}
++		error = ashell_ssh_spawn_using(argv[0], argv, pair[1], pair[1], &pid,
++		    options.jump_host ? ashell_ssh_spawn_with_secret_input : ios_posix_spawn);
++		close(pair[1]);
++		if (argc != 0)
++			argv_free(argv, argc);
++		free(command_string);
++		if (error) {
++			close(pair[0]);
++			close(output);
++			fatal("proxy spawn failed: %s", strerror(error));
++		}
++		proxy_command_pid = pid;
++		if (ssh_packet_set_connection(ssh, pair[0], output) == NULL) {
++			close(pair[0]);
++			close(output);
++			return -1;
++		}
++		return 0;
++	}
++#endif
+ 	/* Create pipes for communicating with the proxy. */
+ 	if (pipe(pin) == -1 || pipe(pout) == -1)
+ 		fatal("Could not create pipes to communicate with the proxy: %.100s",
+@@ -605,12 +658,15 @@
+ 	const char *msg, *again = "Please type 'yes' or 'no': ";
+ 	const char *again_fp = "Please type 'yes', 'no' or the fingerprint: ";
+ 	char *p, *cp;
+-	int ret = -1;
++	int ret = -1, flags = RP_ECHO;
+ 
++#ifdef ASHELL_OPENSSH
++	flags |= RP_HOSTKEY_CONFIRM;
++#endif
+ 	if (options.batch_mode)
+ 		return 0;
+ 	for (msg = prompt;;msg = fingerprint ? again_fp : again) {
+-		cp = p = read_passphrase(msg, RP_ECHO);
++		cp = p = read_passphrase(msg, flags);
+ 		if (p == NULL)
+ 			return 0;
+ 		p += strspn(p, " \t"); /* skip leading whitespace */
+--- a/sshconnect2.c
++++ b/sshconnect2.c
+@@ -1054,7 +1054,15 @@
+ 		error("Permission denied, please try again.");
+ 
+ 	xasprintf(&prompt, "%s@%s's password: ", authctxt->server_user, host);
++#ifdef ASHELL_OPENSSH
++	password = read_passphrase(prompt, RP_ASHELL_SECRET | RP_ALLOW_EOF);
++#else
+ 	password = read_passphrase(prompt, 0);
++#endif
++	if (password == NULL) {
++		free(prompt);
++		return 0;
++	}
+ 	if ((r = sshpkt_start(ssh, SSH2_MSG_USERAUTH_REQUEST)) != 0 ||
+ 	    (r = sshpkt_put_cstring(ssh, authctxt->server_user)) != 0 ||
+ 	    (r = sshpkt_put_cstring(ssh, authctxt->service)) != 0 ||
+@@ -1112,7 +1120,11 @@
+ 	snprintf(prompt, sizeof(prompt),
+ 	    "Enter %.30s@%.128s's old password: ",
+ 	    authctxt->server_user, host);
++#ifdef ASHELL_OPENSSH
++	password = read_passphrase(prompt, RP_ASHELL_SECRET);
++#else
+ 	password = read_passphrase(prompt, 0);
++#endif
+ 	if ((r = sshpkt_put_cstring(ssh, password)) != 0)
+ 		goto out;
+ 
+@@ -1122,7 +1134,12 @@
+ 		snprintf(prompt, sizeof(prompt),
+ 		    "Enter %.30s@%.128s's new password: ",
+ 		    authctxt->server_user, host);
++#ifdef ASHELL_OPENSSH
++		password = read_passphrase(prompt,
++		    RP_ASHELL_SECRET | RP_ALLOW_EOF);
++#else
+ 		password = read_passphrase(prompt, RP_ALLOW_EOF);
++#endif
+ 		if (password == NULL) {
+ 			/* bail out */
+ 			r = 0;
+@@ -1131,7 +1148,11 @@
+ 		snprintf(prompt, sizeof(prompt),
+ 		    "Retype %.30s@%.128s's new password: ",
+ 		    authctxt->server_user, host);
++#ifdef ASHELL_OPENSSH
++		retype = read_passphrase(prompt, RP_ASHELL_SECRET);
++#else
+ 		retype = read_passphrase(prompt, 0);
++#endif
+ 		if (strcmp(password, retype) != 0) {
+ 			freezero(password, strlen(password));
+ 			logit("Mismatch; try again, EOF to quit.");
+@@ -1550,8 +1571,13 @@
+ 		if (i == 0)
+ 			passphrase = "";
+ 		else {
++#ifdef ASHELL_OPENSSH
++			passphrase = read_passphrase(prompt,
++			    RP_ASHELL_SECRET | RP_ALLOW_EOF);
++#else
+ 			passphrase = read_passphrase(prompt, 0);
+-			if (*passphrase == '\0') {
++#endif
++			if (passphrase == NULL || *passphrase == '\0') {
+ 				debug2("no passphrase given, try next key");
+ 				free(passphrase);
+ 				break;
+@@ -2127,7 +2153,12 @@
+ 		    authctxt->server_user, options.host_key_alias ?
+ 		    options.host_key_alias : authctxt->host, prompt) == -1)
+ 			fatal_f("asmprintf failed");
++#ifdef ASHELL_OPENSSH
++		response = read_passphrase(display_prompt,
++		    (echo ? RP_ECHO : 0) | RP_ASHELL_SECRET);
++#else
+ 		response = read_passphrase(display_prompt, echo ? RP_ECHO : 0);
++#endif
+ 		if ((r = sshpkt_put_cstring(ssh, response)) != 0)
+ 			goto out;
+ 		freezero(response, strlen(response));
+--- a/clientloop.c
++++ b/clientloop.c
+@@ -2881,10 +2881,23 @@
+ 	}
+ }
+ 
++#ifdef ASHELL_OPENSSH
++__thread struct ssh *ashell_cleanup_ssh;
++#endif
++
+ /* client specific fatal cleanup */
+ void
+ cleanup_exit(int i)
+ {
++#ifdef ASHELL_OPENSSH
++	/*
++	 * ssh runs as a thread, so exit does not close the channel fds. A
++	 * failed -W proxy kept its dup of the worker socket open and the
++	 * outer ssh never saw EOF.
++	 */
++	if (ashell_cleanup_ssh != NULL)
++		channel_close_all(ashell_cleanup_ssh);
++#endif
+ 	leave_raw_mode(options.request_tty == REQUEST_TTY_FORCE);
+ 	if (options.control_path != NULL && muxserver_sock != -1)
+ 		unlink(options.control_path);
