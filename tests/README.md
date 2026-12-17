@@ -316,6 +316,14 @@ expected='      14
 xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" 'wc -c' "$expected"
 ```
 
+Use `--wait` to check the status returned by `ios_full_waitpid` after a logical fork. A direct thread exit in `tr` used to leave status 130 even when the translated bytes were correct.
+
+```sh
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" --wait 'tr o X' $'Xne twX\nthree\n'
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" --wait 'tr -d o' $'ne tw\nthree\n'
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" --wait 'tr' '' 1
+```
+
 For `expr`, also copy `ssh_agent.framework` and its matching `openssl.framework` to the probe's `Frameworks` directory. Check both numeric and string output. Autoconf uses the string case to detect the object file suffix.
 
 ```sh

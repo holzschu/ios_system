@@ -413,8 +413,7 @@ endloop:
     }
     cset_free(squeeze);
     cmap_free(map);
-    pthread_exit(NULL);
-	// exit (0);
+    return 0;
 }
 
 static struct cset *
