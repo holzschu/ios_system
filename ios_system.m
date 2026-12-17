@@ -5524,18 +5524,10 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
         if (commandList == nil) initializeCommandList();
         NSString* commandName = systemShell ? @"sh" : @(argv[0]);
         if ([commandName isEqualToString:@"sh"] && commandList[@"dash"]) {
-            // Keep the command-line sh -c compatibility entry. /bin/sh,
-            // argv-based exec and script invocations use the POSIX shell.
-            bool compatibilityCommand = false;
-            if (!systemShell && !shellArgv) {
-                // Leave -, -- and long options to Dash.
-                for (int i = 1; i < argc && argv[i][0] == '-' && argv[i][1] && argv[i][1] != '-'; i++) {
-                    if (strchr(argv[i] + 1, 'c')) {
-                        compatibilityCommand = true;
-                        break;
-                    }
-                }
-            }
+            // sh_main ignores unknown flags and treats option operands as commands.
+            bool compatibilityCommand = !systemShell && !shellArgv && argc > 2 &&
+                (!strcmp(argv[1], "-c") || !strcmp(argv[1], "-ec")) &&
+                argv[2][0] != '-' && argv[2][0] != '+';
             if (!compatibilityCommand) commandName = @"dash";
         }
         NSArray* commandStructure = [commandList objectForKey: commandName];

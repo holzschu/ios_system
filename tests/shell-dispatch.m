@@ -124,6 +124,12 @@ int main(int argc, char **argv) {
 
         failed |= checkCommand("ordinary sh -ec forwards the command argument", NULL, NULL,
                                "sh -ec 'shell-dispatch-legacy' legacy-argument", 0, "legacy-argument");
+        failed |= checkCommand("sh -co consumes the option name", NULL, NULL,
+                               "sh -co errexit 'false; echo survived'", 1, "");
+        failed |= checkCommand("sh rejects an unknown short option before -c", NULL, NULL,
+                               "sh -Zc 'shell-dispatch-legacy' legacy-argument", 2, "");
+        failed |= checkCommand("sh -c -o consumes the option name", NULL, NULL,
+                               "sh -c -o errexit 'false; echo survived'", 1, "");
 
         NSString *dashNamedScript = @"printf '%s\\n' 'script named -c'\nexit 23\n";
         if (![dashNamedScript writeToFile:@"-c" atomically:YES encoding:NSUTF8StringEncoding error:NULL])
