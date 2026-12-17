@@ -122,6 +122,16 @@ int main(int argc, char **argv) {
         int failed = checkCommand("ordinary sh -c forwards the command argument", NULL, NULL,
                                   "sh -c 'shell-dispatch-legacy' legacy-argument", 0, "legacy-argument");
 
+        failed |= checkCommand("ordinary sh -ec forwards the command argument", NULL, NULL,
+                               "sh -ec 'shell-dispatch-legacy' legacy-argument", 0, "legacy-argument");
+
+        NSString *dashNamedScript = @"printf '%s\\n' 'script named -c'\nexit 23\n";
+        if (![dashNamedScript writeToFile:@"-c" atomically:YES encoding:NSUTF8StringEncoding error:NULL])
+            return 2;
+        failed |= checkCommand("sh -- -c runs the script", NULL, NULL, "sh -- -c", 23, "script named -c\n");
+        failed |= checkCommand("sh - -c runs the script", NULL, NULL, "sh - -c", 23, "script named -c\n");
+        failed |= checkCommand("sh rejects an unknown long option", NULL, NULL, "sh --command", 2, "");
+
         NSString *scriptBody = @"#!/bin/sh\n"
                                 "[ \"$#\" -eq 3 ] && [ \"$1\" = script ] && [ -z \"$2\" ] || exit 25\n"
                                 "printf '<%s>\\n' \"$3\"\n"

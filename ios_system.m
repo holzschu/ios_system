@@ -5528,8 +5528,9 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
             // argv-based exec and script invocations use the POSIX shell.
             bool compatibilityCommand = false;
             if (!systemShell && !shellArgv) {
-                for (int i = 1; i < argc && argv[i][0] == '-'; i++) {
-                    if (strchr(argv[i], 'c')) {
+                // Leave -, -- and long options to Dash.
+                for (int i = 1; i < argc && argv[i][0] == '-' && argv[i][1] && argv[i][1] != '-'; i++) {
+                    if (strchr(argv[i] + 1, 'c')) {
                         compatibilityCommand = true;
                         break;
                     }
