@@ -30,6 +30,9 @@ jobs:
     - name: xcode-version
       run: xcodebuild -version
 
+    - name: Test consecutive sed commands
+      run: bash tests/sed-reentry.sh
+
     - name: build-ios_system
       run: swift run --verbose --package-path xcfs build
 

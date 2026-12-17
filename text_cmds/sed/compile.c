@@ -948,5 +948,6 @@ uselabel(void)
                 warnx("%lu: %s: unused label '%s'", linenum, fname, lh->lh_cmd->t);
 			free(lh);
 		}
+		labels[i] = NULL;
 	}
 }
