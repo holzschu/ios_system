@@ -2113,10 +2113,9 @@ static void* run_function(void* parameters) {
     p->commandStarted = true;
     commandPid = p->pid;
     currentOwnedStreams = p->ownedStreams;
-    ios_log("Storing thread_id: %p pid: %d isPipeOut: %x isPipeErr: %x stdin %d stdout %d stderr %d command= %{public}.*s%s\n", pthread_self(), ios_currentPid(), p->isPipeOut, p->isPipeErr,
-          (p->stdin == nil) ? -1 : fileno(p->stdin),
-          (p->stdout == nil) ? -1 : fileno(p->stdout),
-          (p->stderr == nil) ? -1 : fileno(p->stderr), COMMAND_LOG_ARGS(p->argv[0]));
+    // fileno() locks the stream. A reader can hold it until this producer starts.
+    ios_log("Storing thread_id: %p pid: %d isPipeIn: %x isPipeOut: %x isPipeErr: %x command= %{public}.*s%s\n",
+            pthread_self(), ios_currentPid(), p->isPipeIn, p->isPipeOut, p->isPipeErr, COMMAND_LOG_ARGS(p->argv[0]));
     // Read the pane flags before releasing the PID reservation. A sibling can
     // start replacing the global environment as soon as its fork returns.
     bool paneInput = !p->registeredRootImage && p->argc > 1 &&
@@ -5898,10 +5897,6 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
             params->dlHandle = handle;
             params->isPipeIn = (params->stdin != thread_stdin);
             params->isPipeOut = (params->stdout != thread_stdout);
-            if (params->stdout != NULL)
-                ios_log("params->stdout: %d thread_stdout: %d \n", fileno(params->stdout), fileno(thread_stdout));
-            if (params->stdin != NULL)
-                ios_log("params->stdin: %d thread_stdin: %d \n", fileno(params->stdin), fileno(thread_stdin));
             params->isPipeErr = (params->stderr != thread_stderr) && (params->stderr != params->stdout);
             params->storeRootThread = false;
             pid_t candidate = ios_currentPid();
@@ -6048,7 +6043,11 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
     ios_log("returning from ios_system, global_errno= %d\n", currentSession->global_errno);
     free(shellName);
     free(originalCommand); // releases cmd, which was a strdup of inputCommand
-    if (!callerOwnsStream(thread_stdin)) fflush(thread_stdin);
+    // A pipeline reader can still be waiting for its producer to run.
+    if (thread_stdin && !callerOwnsStream(thread_stdin) && ftrylockfile(thread_stdin) == 0) {
+        fflush(thread_stdin);
+        funlockfile(thread_stdin);
+    }
     fflush(thread_stdout);
     fflush(thread_stderr);
     return currentSession->global_errno;
