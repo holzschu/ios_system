@@ -316,6 +316,13 @@ expected='      14
 xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" 'wc -c' "$expected"
 ```
 
+For `expr`, also copy `ssh_agent.framework` and its matching `openssl.framework` to the probe's `Frameworks` directory. Check both numeric and string output. Autoconf uses the string case to detect the object file suffix.
+
+```sh
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" 'expr 4 + 3' $'7\n'
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" "expr conftest.o : '.*\.\(.*\)'" $'o\n'
+```
+
 Also run `wc -l` expecting `       2\n`, `wc -w` expecting `       3\n`, `wc -m` expecting `      14\n`, and `wc` expecting `       2       3      14\n`. Run `grep three`, `egrep three` and `fgrep three` expecting `three\n`; `cksum` expects `112545809 14\n`, and `sum` expects `63079 1\n`. Those checksum literals were independently obtained from the macOS stock commands, not calculated by the implementation under test.
 
 For the `gzip` output-open error, create a disposable input whose basename has 253 ASCII characters. Its `.gz` output exceeds the filesystem's 255-byte basename limit. Pass `"gzip /absolute/path/to/input"`, an empty expected output argument, and expected status `1` as the optional third argument. The command must fail while retaining all three caller streams and leaving the input intact. Remove the disposable input afterwards. Before the fixes, `wc`, `grep`, `cksum`/`sum` and the `gzip` error case leave only two caller descriptors open; after the fixes all cases exit 0 and print `PASS`. The worker-level pipeline regression in `worker-pipeline.sh` independently checks completion and data transfer for gzip/wc workers.
