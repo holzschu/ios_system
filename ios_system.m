@@ -448,6 +448,7 @@ typedef struct _functionParameters {
     int  numInterpreter;
     int webAssemblyOrder;
     bool storeRootThread;
+    bool dashInterpreter;
     sessionParameters* session;
     struct sigaction savedSignalActions[NSIG];
     bool savedSignalActionsValid[NSIG];
@@ -932,7 +933,7 @@ static void cleanup_function(void* parameters) {
     p->ownedRunning = false;
     pthread_mutex_unlock(&ownedStreamsMutex);
     bool backgroundCommand = p->backgroundCommand;
-    char* commandName = p->registeredRootImage ?: p->argv[0];
+    char* commandName = p->dashInterpreter ? "dash" : (p->registeredRootImage ?: p->argv[0]);
     char* currentSessionCommandName = NULL;
     bool toNonInteractive = false;
     
@@ -2143,7 +2144,7 @@ static void* run_function(void* parameters) {
     thread_stderr = p->stderr;
     thread_context = p->context;
     currentSession = p->session;
-    const char *commandName = p->registeredRootImage ?: p->argv[0];
+    const char *commandName = p->dashInterpreter ? "dash" : (p->registeredRootImage ?: p->argv[0]);
     if ((strcmp(commandName, "less") == 0) || (strcmp(commandName, "more") == 0)) {
         if (currentSession != nil) currentSession->activePager = TRUE;
     }
@@ -3585,15 +3586,18 @@ int sh_main(int argc, char** argv) {
 }
 
 
+static int dispatchCommand(const char *inputCmd, char *const shellArgv[]);
+
 int ios_execv(const char *path, char* const argv[]) {
-    // path and argv[0] are the same (not in theory, but in practice, since Python wrote the command)
-    // start "child" with the child streams:
-    char* cmd = concatenateArgv(argv);
+    // Shell options, the command string and script arguments are already split.
+    // Other callers also use this API for a whole command line in argv[0].
+    bool shell = path && (!strcmp(path, "sh") || !strcmp(path, "/bin/sh") || !strcmp(path, "dash"));
+    char *command = shell ? NULL : concatenateArgv(argv);
     spawnedChild = true;
-    int returnValue = ios_system(cmd);
+    int status = shell ? dispatchCommand(path, argv) : ios_system(command);
     spawnedChild = false;
-    free(cmd);
-    return returnValue;
+    free(command);
+    return status;
 }
 
 // Same as ios_execv, but returns as soon as the child is started; wait with ios_waitpid(pid)
@@ -4735,7 +4739,11 @@ reject:
     return error;
 }
 
-int ios_system(const char* inputCmd) {
+int ios_system(const char *inputCmd) {
+    return dispatchCommand(inputCmd, NULL);
+}
+
+static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
     ios_log("command = %{public}.*s%s pid= %d\n", COMMAND_LOG_ARGS(inputCmd), ios_currentPid());
 
     char* command;
@@ -4773,7 +4781,9 @@ int ios_system(const char* inputCmd) {
     if (thread_stderr == 0) thread_stderr = currentSession->stderr;
     if (thread_context == 0) thread_context = currentSession->context;
 
-    char* cmd = strdup(inputCmd);
+    // A shell argv has no outer aliases, expansions, pipelines or redirects.
+    // It still consumes the pending child streams set by ios_dup2.
+    char* cmd = strdup(shellArgv ? "" : inputCmd);
     char* maxPointer = cmd + strlen(cmd);
     char* originalCommand = cmd;
     // fprintf(thread_stderr, "Command sent: %s \n", cmd); fflush(stderr);
@@ -5213,16 +5223,40 @@ int ios_system(const char* inputCmd) {
                 }
             }
         }
-        free(dontExpand);
-        //
-        // NH, TODO: this is probably the place where we separate between parsing the command (above) and execv (below)
-        // ios_execv(argv[0], argv);
+    }
+    free(dontExpand);
+    char *shellName = NULL;
+    if (shellArgv) {
+        free(argv);
+        argv = NULL;
+        int error = copyExecVector(shellArgv, &argv, &argc);
+        if (!error && argc == 0) error = EINVAL;
+        if (!error) {
+            char *path = strdup(inputCmd);
+            if (path) {
+                shellName = argv[0];
+                argv[0] = path;
+            } else {
+                error = ENOMEM;
+            }
+        }
+        if (error) {
+            for (int i = 0; i < argc; i++) free(argv[i]);
+            argc = 0;
+            currentSession->global_errno = 126;
+        }
+    }
+    if (argc != 0) {
         // Now call the actual command:
         // - is argv[0] a command that refers to a file? (either absolute path, or in $PATH)
         //   if so, does it exist, does it have +x bit set, does it have #! python or #! lua on the first line?
         //   if yes to all, call the relevant interpreter. Works for hg, for example.
         bool forwardScript = false;
-        if (argv[0][0] == '\\') {
+        bool usesShebang = false;
+        bool registryOnly = argv[0][0] == '\\';
+        const char *program = registryOnly ? argv[0] + 1 : argv[0];
+        bool systemShell = strcmp(program, "/bin/sh") == 0;
+        if (registryOnly) {
             // Just remove the \ at the beginning
             // There can be several versions of a command (e.g. ls as precompiled and ls written in Python)
             // The executable file has precedence, unless the user has specified they want the original
@@ -5259,7 +5293,8 @@ int ios_system(const char* inputCmd) {
                 NSString* test_string = @"~";
                 commandName = [commandName stringByReplacingOccurrencesOfString:test_string withString:replacement_string options:NULL range:NSMakeRange(0, 1)];
             }
-            if ([NSFileManager.defaultManager fileExistsAtPath:commandName isDirectory:&isDir]  && (!isDir)) {
+            // /bin/sh names the app's shell regardless of the host filesystem and PATH.
+            if (!systemShell && [NSFileManager.defaultManager fileExistsAtPath:commandName isDirectory:&isDir] && !isDir) {
                 // File exists, is a file.
                 struct stat sb;
                 if (stat(commandName.UTF8String, &sb) == 0) {
@@ -5272,7 +5307,7 @@ int ios_system(const char* inputCmd) {
             }
             // if commandName contains "/", then it's a path, and we don't search for it in PATH.
             cmdIsAPath = ([commandName rangeOfString:@"/"].location != NSNotFound);
-            if (!cmdIsAPath || cmdIsAFile) {
+            if (!systemShell && (!cmdIsAPath || cmdIsAFile)) {
                 // We go through the path, because that command may be a file in the path
                 // Honor the command environment, including npm's local bin directories.
                 NSString* checkingPath = [NSString stringWithCString:libc_getenv("PATH") ?: "" encoding:NSUTF8StringEncoding];
@@ -5411,6 +5446,7 @@ int ios_system(const char* inputCmd) {
                                 }
                                 unsigned long numComponents = components.count;
                                 if (numComponents > 0) {
+                                    usesShebang = true;
                                     // Only preserve the host selection for installed launchers.
                                     // A workspace script can have the same basename.
                                     const char *home = ios_getenv("HOME");
@@ -5464,7 +5500,7 @@ int ios_system(const char* inputCmd) {
                     if (cmdIsAFile) break; // else keep going through the path elements.
                 }
             }
-            if (!cmdIsReal || (cmdIsAPath && !cmdIsAFile)) {
+            if (!systemShell && (!cmdIsReal || (cmdIsAPath && !cmdIsAFile))) {
                 // argv[0] is a file that doesn't exist, or has size 0. Probably one of our commands.
                 // Replace with its name:
                 char* newName = basename(argv[0]);
@@ -5482,41 +5518,26 @@ int ios_system(const char* inputCmd) {
         // and we have inserted the name of the script at the beginning, or it is a builtin command
         int (*function)(int ac, char** av) = NULL;
         if (commandList == nil) initializeCommandList();
-        NSString* commandName = [NSString stringWithCString:argv[0] encoding:NSUTF8StringEncoding];
-        if ([commandName isEqualToString:@"sh"]) {
-            // if it's sh -c commands (or sh -c command1 || command2), we continue using our own sh_main
-            // (for continuity: keep our known bugs, rather than break things).
-            // otherwise we use dash_main:
-            bool cflag = false;
-            // Technically, "-c" should be the first argument of sh, so no need to scan through all arguments
-            // But we're being extra careful.
-            for (int i = 1; i < argc; i++) {
-                if (argv[i][0] == '-') {
-                    if (strlen(argv[i]) == 1) continue;
-                    if (strchr(argv[i], 'c') != NULL) {
-                        cflag = true;
-                        break;
-                    }
-                } else break;
-            }
-            if (!cflag) { // We need to know it's dash, not sh.
-                commandName = @"dash";
-                argv[0] = realloc(argv[0], 5);
-                strcpy(argv[0], "dash");
-            }
-        }
-        //
+        NSString* commandName = systemShell ? @"sh" : @(argv[0]);
+        bool isSh = [commandName isEqualToString:@"sh"];
+        // Use the registered POSIX shell for both scripts and -c. Embedders
+        // without Dash still have the original sh_main compatibility command.
+        if (isSh && commandList[@"dash"]) commandName = @"dash";
         NSArray* commandStructure = [commandList objectForKey: commandName];
         void* handle = NULL;
         bool isDash = [commandName isEqualToString:@"dash"];
+        // The text relay uses the executable name as argv[0]. A typed shell
+        // invocation needs the caller's original name for $0 and login mode.
+        bool canRelay = !(shellName && isDash);
         // Decide once, after script and Wasm resolution but before loading a
         // framework into the worker. A worker's wasm alias uses WasmKit with
         // pane streams. The host's wasm entry uses the window's WebView.
-        if (hostWanted(argv[0], argc > 1 ? argv[1] : NULL) || (forwardScript && !workerRequired(argv[0]))) {
+        if (canRelay && (hostWanted(argv[0], argc > 1 ? argv[1] : NULL) ||
+                         (forwardScript && !workerRequired(argv[0])))) {
             params->hostCommand = [commandName isEqualToString:@"wasm"] &&
                 [commandStructure[1] isEqualToString:@"wasmkit"] ? "wasmkit" : argv[0];
             handle = RTLD_DEFAULT;
-        } else if (spawnedChild && commandStructure && ios_getenv("TMUX_PANE") &&
+        } else if (canRelay && spawnedChild && commandStructure && ios_getenv("TMUX_PANE") &&
                    ios_getenv("ASHELL_WORKER_PID") && workerWanted(argv[0]) && !workerRequired(argv[0])) {
             // Only a pane shell's exec crosses this boundary. The receiving
             // worker starts its root via ios_system, so it cannot redispatch it.
@@ -5708,6 +5729,7 @@ int ios_system(const char* inputCmd) {
                 if ((numInterpreter >= 0) && (numInterpreter < numDashCommands)) {
                     params->numInterpreter = numInterpreter;
                     dashIsRunning[numInterpreter] = true;
+                    params->dashInterpreter = isDash;
                     ios_log("Starting a dash shell: %d", params->numInterpreter);
                     if (numInterpreter > 0) {
                         char suffix[2];
@@ -5857,6 +5879,12 @@ int ios_system(const char* inputCmd) {
             // points where we can exit from a shell function.
             // Commands call pthread_exit instead of exit
             // thread is attached, could also be un-attached
+            // A shebang supplies its own interpreter name and login mode.
+            if (params->dashInterpreter && shellName && !usesShebang) {
+                free(argv[0]);
+                argv[0] = shellName;
+                shellName = NULL;
+            }
             params->argc = argc;
             params->argv = argv;
             params->function = function;
@@ -5877,10 +5905,12 @@ int ios_system(const char* inputCmd) {
             long rootPid = rootMarker ? strtol(rootMarker, &rootEnd, 10) : -1;
             bool workerRoot = rootMarker && rootEnd != rootMarker && *rootEnd == '\0' &&
                 rootPid >= 0 && params->pid >= 0 && rootPid == params->pid;
-            params->workerEligible = workerRequired(commandName.UTF8String)
-                ? (spawnedChild || !workerRoot)
-                : workerWanted(commandName.UTF8String) &&
-                    (spawnedChild || ios_getenv("ASHELL_WORKER_PID") == NULL);
+            if (canRelay) {
+                params->workerEligible = workerRequired(commandName.UTF8String)
+                    ? (spawnedChild || !workerRoot)
+                    : workerWanted(commandName.UTF8String) &&
+                        (spawnedChild || ios_getenv("ASHELL_WORKER_PID") == NULL);
+            }
             if (params->asyncSpawn) params->backgroundCommand = true;
             // params->session = currentSession;
             // Before starting, do we have enough file descriptors available?
@@ -6006,10 +6036,10 @@ int ios_system(const char* inputCmd) {
         ios_storePidStatus(ios_currentPid(), currentSession->global_errno);
         ios_storeThreadId(0);
         free(argv); // argv is otherwise freed in cleanup_function
-        free(dontExpand);
         free(params);
     }
     ios_log("returning from ios_system, global_errno= %d\n", currentSession->global_errno);
+    free(shellName);
     free(originalCommand); // releases cmd, which was a strdup of inputCommand
     if (!callerOwnsStream(thread_stdin)) fflush(thread_stdin);
     fflush(thread_stdout);
