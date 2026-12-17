@@ -4576,6 +4576,10 @@ static int stageCommandExec(const char *image, char *const argv[], char *const e
     if (!root || commandPid != root->pid) return ESRCH;
     if (root->replacement) return EBUSY;
     if (!argv || !argv[0] || !envp || !streams) return EINVAL;
+    if (commandList == nil) initializeCommandList();
+    // Stock spawn resolves /bin/sh through the sh placeholder. This typed
+    // replacement needs the POSIX interpreter with the original argv.
+    if (image && strcmp(image, "sh") == 0 && commandList[@"dash"]) image = "dash";
     int (*entry)(int, char **) = NULL;
     void *handle;
     int error = resolveRegisteredWorkerImage(image, &entry, &handle);
@@ -5519,10 +5523,20 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
         int (*function)(int ac, char** av) = NULL;
         if (commandList == nil) initializeCommandList();
         NSString* commandName = systemShell ? @"sh" : @(argv[0]);
-        bool isSh = [commandName isEqualToString:@"sh"];
-        // Use the registered POSIX shell for both scripts and -c. Embedders
-        // without Dash still have the original sh_main compatibility command.
-        if (isSh && commandList[@"dash"]) commandName = @"dash";
+        if ([commandName isEqualToString:@"sh"] && commandList[@"dash"]) {
+            // Keep the command-line sh -c compatibility entry. /bin/sh,
+            // argv-based exec and script invocations use the POSIX shell.
+            bool compatibilityCommand = false;
+            if (!systemShell && !shellArgv) {
+                for (int i = 1; i < argc && argv[i][0] == '-'; i++) {
+                    if (strchr(argv[i], 'c')) {
+                        compatibilityCommand = true;
+                        break;
+                    }
+                }
+            }
+            if (!compatibilityCommand) commandName = @"dash";
+        }
         NSArray* commandStructure = [commandList objectForKey: commandName];
         void* handle = NULL;
         bool isDash = [commandName isEqualToString:@"dash"];

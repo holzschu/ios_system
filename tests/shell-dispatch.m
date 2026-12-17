@@ -1,14 +1,39 @@
 #import <Foundation/Foundation.h>
 #import "ios_system.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "ios_error.h"
+#include "ios_spawn.h"
+
+int shell_dispatch_legacy_fixture(int argc, char **argv) {
+    if (argc != 2 || strcmp(argv[1], "legacy-argument")) return 25;
+    fputs("legacy-argument", thread_stdout);
+    return 0;
+}
+
+int shell_dispatch_worker_fixture(int argc, char **argv) {
+    if (argc != 1) return 25;
+    int directory = open("worker-cwd", O_RDONLY | O_DIRECTORY);
+    if (directory < 0) return 26;
+    int streams[] = {fileno(thread_stdin), fileno(thread_stdout), fileno(thread_stderr)};
+    char *args[] = {"/bin/sh", "-ec",
+        "test -f cwd-witness; test \"$PATH\" = /shell-dispatch-path; "
+        "printf '<%s|%s>\\n' \"$0\" \"$1\"; exit 23",
+        "stock-probe", "two words; $HOME | *", NULL};
+    char *env[] = {"PATH=/shell-dispatch-path", NULL};
+    // The stock spawn broker resolves /bin/sh to its registered sh image.
+    int error = ios_stage_registered_worker_exec("sh", args, env, streams, directory);
+    close(directory);
+    if (error) fprintf(thread_stderr, "stage stock sh: %s\n", strerror(error));
+    return error ? 26 : 0;
+}
 
 static int checkCommand(const char *label, const char *path, char *const argv[],
-                        const char *line, const char *expected) {
+                        const char *line, int expectedStatus, const char *expected) {
     FILE *output = tmpfile();
     if (!output) return 1;
     ios_setStreams(stdin, output, stderr);
@@ -31,7 +56,7 @@ static int checkCommand(const char *label, const char *path, char *const argv[],
     thread_stdout = stdout;
     fclose(output);
     int code = waited == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    bool passed = returned == 23 && code == 23 && count == strlen(expected) &&
+    bool passed = returned == expectedStatus && code == expectedStatus && count == strlen(expected) &&
         memcmp(bytes, expected, count) == 0;
     fprintf(stderr, "%s: %s (returned %d, waited %d, %zu bytes)\n",
             label, passed ? "PASS" : "FAIL", returned, code, count);
@@ -93,6 +118,10 @@ int main(int argc, char **argv) {
         ios_switchSession("shell-dispatch");
         joinMainThread = true;
 
+        replaceCommand(@"shell-dispatch-legacy", @"shell_dispatch_legacy_fixture", false);
+        int failed = checkCommand("ordinary sh -c forwards the command argument", NULL, NULL,
+                                  "sh -c 'shell-dispatch-legacy' legacy-argument", 0, "legacy-argument");
+
         NSString *scriptBody = @"#!/bin/sh\n"
                                 "[ \"$#\" -eq 3 ] && [ \"$1\" = script ] && [ -z \"$2\" ] || exit 25\n"
                                 "printf '<%s>\\n' \"$3\"\n"
@@ -100,38 +129,41 @@ int main(int argc, char **argv) {
         if (![scriptBody writeToFile:@"shell script" atomically:YES encoding:NSUTF8StringEncoding error:NULL])
             return 2;
         char *script[] = {"sh", "./shell script", "script", "", "two words; $HOME | *", NULL};
-        int failed = checkCommand("sh script", "sh", script, NULL, "<two words; $HOME | *>\n");
+        failed |= checkCommand("sh script on the command line", NULL, NULL,
+                               "sh './shell script' script '' 'two words; $HOME | *'",
+                               23, "<two words; $HOME | *>\n");
+        failed |= checkCommand("sh script", "sh", script, NULL, 23, "<two words; $HOME | *>\n");
         failed |= checkCommand("/bin/sh script selected by path", "/bin/sh", script, NULL,
-                               "<two words; $HOME | *>\n");
+                               23, "<two words; $HOME | *>\n");
 
         char *command[] = {"sh", "-ec",
             "test \"$0\" = probe; test \"$#\" -eq 2; test -z \"$1\"; "
             "value=$(printf '%s' \"$2\"); printf '<%s>\\n' \"$value\"; exit 23",
             "probe", "", "two words; $HOME | *", NULL};
         failed |= checkCommand("sh -ec with positional arguments", "sh", command, NULL,
-                               "<two words; $HOME | *>\n");
+                               23, "<two words; $HOME | *>\n");
         failed |= checkCommand("/bin/sh -ec selected by path", "/bin/sh", command, NULL,
-                               "<two words; $HOME | *>\n");
+                               23, "<two words; $HOME | *>\n");
 
         char *literal[] = {"/bin/sh", "-c", "printf '%s' \"$1\"; exit 23",
                            "probe", "'\"\036\\", NULL};
-        failed |= checkCommand("literal shell argv", "/bin/sh", literal, NULL, "'\"\036\\");
+        failed |= checkCommand("literal shell argv", "/bin/sh", literal, NULL, 23, "'\"\036\\");
 
         char *name[] = {"probe", "-c", "printf '%s' \"$0\"; exit 23", NULL};
-        failed |= checkCommand("shell argv[0] supplies $0", "/bin/sh", name, NULL, "probe");
+        failed |= checkCommand("shell argv[0] supplies $0", "/bin/sh", name, NULL, 23, "probe");
         failed |= checkShellExecWithChildStreams();
         failed |= checkCommand("registry-selected /bin/sh in a worker", NULL, NULL,
-                               "'\\/bin/sh' '-c' 'printf \"%s\" \"$0\"; exit 23'", "/bin/sh");
+                               "'\\/bin/sh' '-c' 'printf \"%s\" \"$0\"; exit 23'", 23, "/bin/sh");
 
         // The worker-facing command string is the form emitted for Samurai's spawn argv.
         failed |= checkCommand("Samurai /bin/sh -c", NULL, NULL,
                                "'/bin/sh' '-c' 'printf '\\''<%s>\\n'\\'' \"two words; \\$HOME | *\"; exit 23'",
-                               "<two words; $HOME | *>\n");
+                               23, "<two words; $HOME | *>\n");
         const char *redirected = "recipe output";
         if (unlink(redirected) && errno != ENOENT) return 2;
         char *recipe[] = {"/bin/sh", "-c",
                          "printf '%s\\n' \"two words\" > 'recipe output'; exit 23", NULL};
-        failed |= checkCommand("/bin/sh recipe with redirect", "/bin/sh", recipe, NULL, "");
+        failed |= checkCommand("/bin/sh recipe with redirect", "/bin/sh", recipe, NULL, 23, "");
         NSData *bytes = [NSData dataWithContentsOfFile:@(redirected)];
         NSData *expected = [@"two words\n" dataUsingEncoding:NSUTF8StringEncoding];
         if (![bytes isEqualToData:expected]) {
@@ -151,7 +183,7 @@ int main(int argc, char **argv) {
         NSString *path = [NSString stringWithFormat:@"%@/path-shadow:%s", files.currentDirectoryPath, ios_getenv("PATH")];
         if (ios_setenv("PATH", path.UTF8String, 1)) return 2;
         char *shadow[] = {"sh", "two words", NULL};
-        failed |= checkCommand("sh resolves through PATH", "sh", shadow, NULL, "<two words>\n");
+        failed |= checkCommand("sh resolves through PATH", "sh", shadow, NULL, 23, "<two words>\n");
 
         NSString *home = [files.currentDirectoryPath stringByAppendingPathComponent:@"isolated-home"];
         NSString *documents = [home stringByAppendingPathComponent:@"Documents"];
@@ -165,13 +197,37 @@ int main(int argc, char **argv) {
             (unlink(marker.fileSystemRepresentation) && errno != ENOENT) ||
             ios_setenv("HOME", home.UTF8String, 1)) return 2;
         char *loginName[] = {"-sh", "two words", NULL};
-        failed |= checkCommand("PATH script with login-style argv[0]", "sh", loginName, NULL, "<two words>\n");
+        failed |= checkCommand("PATH script with login-style argv[0]", "sh", loginName, NULL, 23, "<two words>\n");
         if ([files fileExistsAtPath:marker]) {
             fprintf(stderr, "PATH script unexpectedly read a login profile\n");
             failed = 1;
         }
 
-        failed |= checkCommand("/bin/sh bypasses PATH", "/bin/sh", script, NULL, "<two words; $HOME | *>\n");
+        failed |= checkCommand("/bin/sh bypasses PATH", "/bin/sh", script, NULL, 23, "<two words; $HOME | *>\n");
+        // Run this last because a successful image replacement takes over cwd.
+        if (![files createDirectoryAtPath:@"worker-cwd" withIntermediateDirectories:YES attributes:nil error:NULL] ||
+            ![@"cwd" writeToFile:@"worker-cwd/cwd-witness" atomically:YES
+                        encoding:NSUTF8StringEncoding error:NULL]) return 2;
+        replaceCommand(@"shell-dispatch-worker", @"shell_dispatch_worker_fixture", false);
+        FILE *workerOutput = tmpfile();
+        if (!workerOutput) return 2;
+        ios_setStreams(stdin, workerOutput, stderr);
+        thread_stdout = workerOutput;
+        joinMainThread = false;
+        pid_t workerPid = ios_fork();
+        char *workerArgs[] = {"shell-dispatch-worker", NULL};
+        int admission = workerPid < 0 ? errno :
+            ios_start_registered_worker_root("shell-dispatch-worker", workerArgs);
+        int status = 0;
+        int code = !admission && ios_full_waitpid(workerPid, &status, 0) == workerPid && WIFEXITED(status)
+            ? WEXITSTATUS(status) : -1;
+        bool passed = code == 23 && streamContainsExactly(workerOutput, "<stock-probe|two words; $HOME | *>\n");
+        fprintf(stderr, "registered stock sh spawn: %s (admission %d, waited %d)\n",
+                passed ? "PASS" : "FAIL", admission, code);
+        ios_setStreams(stdin, stdout, stderr);
+        thread_stdout = stdout;
+        fclose(workerOutput);
+        failed |= !passed;
         alarm(0);
         return failed;
     }
