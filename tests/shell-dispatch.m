@@ -161,6 +161,12 @@ int main(int argc, char **argv) {
                                23, "<two words; $HOME | *>\n");
         failed |= checkCommand("/bin/sh -ec selected by path", "/bin/sh", command, NULL,
                                23, "<two words; $HOME | *>\n");
+        // Autoconf discovers the packaged placeholder and calls its absolute
+        // path with a multiline command containing shell operators.
+        NSString *bundled = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"bin/sh"];
+        char *probe[] = {(char *)bundled.fileSystemRepresentation, "-c",
+            "test \"$1\" = 'one two' &&\nprintf '%s' \"$1\"; exit 23", "check", "one two", NULL};
+        failed |= checkCommand("bundled sh path", probe[0], probe, NULL, 23, "one two");
 
         char *literal[] = {"/bin/sh", "-c", "printf '%s' \"$1\"; exit 23",
                            "probe", "'\"\036\\", NULL};

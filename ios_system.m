@@ -3611,6 +3611,15 @@ int sh_main(int argc, char** argv) {
 static int dispatchCommand(const char *inputCmd, char *const shellArgv[]);
 
 int ios_execv(const char *path, char* const argv[]) {
+    // Autoconf invokes the bundled sh placeholder by its absolute path.
+    // Reconstructing a command line would parse its multiline script twice.
+    if (path && path[0] == '/' && !strcmp(strrchr(path, '/'), "/sh")) {
+        NSString *bundled = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"bin/sh"];
+        struct stat info;
+        if (bundled && !strcmp(path, bundled.fileSystemRepresentation) &&
+            !lstat(path, &info) && S_ISREG(info.st_mode) && info.st_size == 0)
+            path = "/bin/sh";
+    }
     // Shell options, the command string and script arguments are already split.
     // Other callers also use this API for a whole command line in argv[0].
     bool shell = path && (!strcmp(path, "sh") || !strcmp(path, "/bin/sh") || !strcmp(path, "dash"));
