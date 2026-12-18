@@ -230,10 +230,10 @@ static int numVariablesSet[IOS_FIRST_WORKER_PID];
 static char** environment[IOS_FIRST_WORKER_PID];
 static char** copyEnvironment[IOS_FIRST_WORKER_PID];
 static char previousDirectory[IOS_FIRST_WORKER_PID][MAXPATHLEN];
-static int previousPid[IOS_FIRST_WORKER_PID];
+static _Atomic(pid_t) previousPid[IOS_FIRST_WORKER_PID];
 
 static int pid_overflow = 0;
-static pid_t current_pid = 0;
+static _Atomic(pid_t) current_pid = 0;
 static _Atomic(pthread_t) ordinaryReservationOwner;
 // We need to lock current_pid during operations
 pthread_mutex_t pid_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -315,14 +315,17 @@ static pid_t claimPidSlot(pid_t pid, bool worker) {
     if (worker) {
         pthread_mutex_unlock(&pid_mtx);
     } else {
+        // Link the new slot before a retiring predecessor can unlink itself.
+        pthread_mutex_lock(&cleanup_mutex);
         pid_t parent = current_pid;
-        char **currentEnvironment = environmentVariables(parent);
+        previousPid[pid] = parent;
         current_pid = pid;
+        pthread_mutex_unlock(&cleanup_mutex);
+        char **currentEnvironment = environmentVariables(parent);
         numVariablesSet[pid] = 0;
         environment[pid] = NULL;
         storeEnvironment(currentEnvironment);
         getwd(previousDirectory[pid]);
-        previousPid[pid] = parent;
         atomic_store(&ordinaryReservationOwner, pthread_self());
         // Ordinary command registration releases pid_mtx.
     }
@@ -370,12 +373,24 @@ void ios_storeWorkerThread(pid_t pid, pthread_t thread) {
     if (!thread) notify_thread_completion();
 }
 
-// A command that ends hands the current pid back to its parent only if it still is the current
-// one. Another thread may have forked a new pid in the meantime (several threads starting commands
-// at once); an unconditional write would point current_pid at the wrong slot, and ios_storeThreadId
-// would then leave the new command's slot at -1 forever, so that ios_waitpid never returns.
-static inline void ios_restoreParentPid(pid_t pid) {
-    __sync_bool_compare_and_swap(&current_pid, pid, previousPid[pid]);
+// Commands can finish out of order. Unlink a retiring slot before publishing
+// completion so a later exit cannot restore a dead or recycled PID. The
+// launcher may already hold pid_mtx while it waits for this command to exit.
+static void ios_restoreParentPid(pid_t pid) {
+    if (pid <= 0 || pid >= IOS_FIRST_WORKER_PID) return;
+    pthread_mutex_lock(&cleanup_mutex);
+    pid_t head = current_pid;
+    if (head == pid) {
+        current_pid = previousPid[pid];
+    } else {
+        for (pid_t p = head; p != 0; p = previousPid[p]) {
+            if (previousPid[p] == pid) {
+                previousPid[p] = previousPid[pid];
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&cleanup_mutex);
 }
 
 void ios_storeThreadIdForPid(pid_t pid, pthread_t thread) {
@@ -699,7 +714,7 @@ void ios_releaseBackgroundThread(pthread_t thread) {
 void ios_releaseBackgroundThreadId(pid_t pid) {
     if (pid < 0 || pid >= IOS_FIRST_WORKER_PID) return;
     if (thread_ids[pid] != 0) {
-        current_pid = previousPid[pid];
+        ios_restoreParentPid(pid);
         thread_ids[pid] = 0;
         notify_thread_completion();
     }

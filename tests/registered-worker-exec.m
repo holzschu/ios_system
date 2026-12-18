@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: 0BSD
 #import "ios_system.h"
+#include "ios_pid_slots.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -17,9 +18,17 @@ static struct sigaction sourceAction;
 static const char *target = "exec-target";
 static dispatch_semaphore_t staged, resumeSource, holding, finish;
 
+int exec_check_parent(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    const char *value = ios_getenv("EXEC_PARENT");
+    return value && !strcmp(value, "original") ? 0 : 95;
+}
+
 int exec_hold(int argc, char **argv) {
     (void)argc;
     (void)argv;
+    if (ios_setenv("EXEC_PARENT", "holder", 1)) return 96;
     dispatch_semaphore_signal(holding);
     dispatch_semaphore_wait(finish, DISPATCH_TIME_FOREVER);
     return 0;
@@ -139,6 +148,9 @@ int main(int argc, char **argv) {
         int streams[] = {STDIN_FILENO, output[1], STDERR_FILENO};
         if (stage("exec-target", args, env, streams, directory) != ESRCH) return 70;
         if (pipe(disconnected) || close(disconnected[0])) return 75;
+        pid_t original = ios_currentPid();
+        if (ios_setenv("EXEC_PARENT", "original", 1)) return 97;
+        replaceCommand(@"check-parent", @"exec_check_parent", false);
         pid_t holder = shared || handoff ? launchHold(handoff) : -1;
         if ((shared || handoff) && holder < 0) return 83;
         root = ios_fork();
@@ -171,10 +183,29 @@ int main(int argc, char **argv) {
             fprintf(stderr, "root status=%d calls=%d\n", status, calls);
             return 72;
         }
-        if (handoff) ios_waitpid(holder);
-        if (shared || overlap) {
-            dispatch_semaphore_signal(finish);
+        if (overlap) {
+            // The replacement exited before its successor. Reuse its slot
+            // while that successor is still alive, then let the successor exit.
+            pid_t recycled = -1;
+            for (int i = 0; i < IOS_FIRST_WORKER_PID && recycled != root; i++) {
+                recycled = ios_fork();
+                if (recycled < 0 || ios_system("")) return 100;
+                ios_waitpid(recycled);
+                if (ios_currentPid() != holder) return 101;
+            }
+            if (recycled != root) return 102;
+        }
+        if (shared || overlap) dispatch_semaphore_signal(finish);
+        if (handoff || shared || overlap) {
             ios_waitpid(holder);
+            pid_t restored = ios_currentPid();
+            pid_t next = ios_fork();
+            char *check[] = {"check-parent", NULL};
+            if (next < 0 || ios_execv_async(check[0], check) ||
+                ios_full_waitpid(next, &status, 0) != next || !WIFEXITED(status)) return 98;
+            fprintf(stderr, "%s parent=%d restored=%d inherited=%d\n",
+                    mode, original, restored, WEXITSTATUS(status));
+            if (restored != original || WEXITSTATUS(status) || ios_currentPid() != original) return 99;
         }
         if (useImage) {
             struct sigaction action;
