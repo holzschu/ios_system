@@ -14,7 +14,7 @@
 
 NSArray<NSString *> *__known_browsers(void) {
   // TODO: @"opera" opera-http(s): doesn't work
-  return @[@"googlechrome", @"firefox", @"safari", @"yandexbrowser", @"brave", @"opera"];
+  return @[@"defaultbrowser", @"googlechrome", @"firefox", @"safari", @"yandexbrowser", @"brave", @"opera"];
 }
 
 NSURL *__browser_app_url(NSURL *srcURL) {
@@ -38,11 +38,17 @@ NSURL *__browser_app_url(NSURL *srcURL) {
     return nil;
   }
   
-  if ([browser isEqualToString:@"safari"]) {
+  if ([browser isEqualToString:@"defaultbrowser"]) {
+    // open the unmodified URL
     return nil;
   }
   
   NSString *absSrcURLStr = [srcURL absoluteString];
+  
+  if ([browser isEqualToString:@"safari"]) {
+    NSString *url = [absSrcURLStr stringByReplacingOccurrencesOfString:scheme withString:@"x-safari-https" options: 0 range:NSMakeRange(0, scheme.length)];
+    return [NSURL URLWithString:url];
+  }
   
   // browsers with the open-url scheme:
   if (([browser isEqualToString:@"firefox"]) ||
