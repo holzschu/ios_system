@@ -268,6 +268,36 @@ void ios_cleanupWait(void) {
 }
 
 
+// A new ordinary reservation can need the interpreter held by a pending
+// exec. Wake that exec as soon as the PID changes, even before registration
+// releases pid_mtx. An unrelated worker reservation only delays the exec.
+static void unlockCleanupMutex(void *unused) {
+    (void)unused;
+    pthread_mutex_unlock(&cleanup_mutex);
+}
+
+bool ios_lockExecPid(pid_t pid) {
+    bool acquired = false;
+    pthread_mutex_lock(&cleanup_mutex);
+    pthread_cleanup_push(unlockCleanupMutex, NULL);
+    while (current_pid == pid) {
+        if (!cleanup_counter && pthread_mutex_trylock(&pid_mtx) == 0) {
+            acquired = true;
+            break;
+        }
+        pthread_cond_wait(&cleanup_idle, &cleanup_mutex);
+    }
+    pthread_cleanup_pop(1);
+    return acquired;
+}
+
+void ios_unlockPid(void) {
+    pthread_mutex_lock(&cleanup_mutex);
+    pthread_mutex_unlock(&pid_mtx);
+    pthread_cond_broadcast(&cleanup_idle);
+    pthread_mutex_unlock(&cleanup_mutex);
+}
+
 void makeGlobal(void) {
     copyEnvironment[current_pid] = environment[current_pid];
     environment[current_pid] = NULL; // makes it really global
@@ -313,13 +343,14 @@ static pid_t claimPidSlot(pid_t pid, bool worker) {
     ios_resetPidWorkerState(pid);
     thread_ids[pid] = -1; // Not yet started
     if (worker) {
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
     } else {
         // Link the new slot before a retiring predecessor can unlink itself.
         pthread_mutex_lock(&cleanup_mutex);
         pid_t parent = current_pid;
         previousPid[pid] = parent;
         current_pid = pid;
+        pthread_cond_broadcast(&cleanup_idle);
         pthread_mutex_unlock(&cleanup_mutex);
         char **currentEnvironment = environmentVariables(parent);
         numVariablesSet[pid] = 0;
@@ -338,7 +369,7 @@ static pid_t ios_nextAvailablePid(bool worker) {
     if (worker) {
         for (pid_t pid = IOS_FIRST_WORKER_PID; pid < IOS_PID_SLOTS; pid++)
             if (pidSlotAvailable(pid)) return claimPidSlot(pid, true);
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         errno = EAGAIN;
         return -1;
     }
@@ -354,7 +385,7 @@ static pid_t ios_nextAvailablePid(bool worker) {
             last_allocated_pid = candidate;
             if (pidSlotAvailable(candidate)) return claimPidSlot(candidate, false);
         }
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         // Keep pid_mtx released so ending commands can free their slots.
         int cancellation;
         pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
@@ -404,7 +435,7 @@ void ios_storeThreadIdForPid(pid_t pid, pthread_t thread) {
         if (pid > 0 && pid < IOS_FIRST_WORKER_PID) atomic_store(&ordinaryReservationOwner, NULL);
         if (!thread) notify_thread_completion();
     }
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
 }
 
 pid_t ios_callerReservedPid(void) {

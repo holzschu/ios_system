@@ -15,6 +15,9 @@ static int (*stage)(const char *, char *const [], char *const [], const int *, i
 extern int ios_execv_async(const char *, char *const []);
 static bool ordinary, useImage, shared, sibling, overlap;
 static struct sigaction sourceAction;
+static bool contention, late;
+static void (*arm)(int, dispatch_semaphore_t, dispatch_semaphore_t);
+extern int ios_fchdir(int);
 static const char *target = "exec-target";
 static dispatch_semaphore_t staged, resumeSource, holding, finish;
 
@@ -96,7 +99,10 @@ int exec_source(int argc, char **argv) {
     int error = stage(target, args, env, streams, directory);
     if (error) { fprintf(stderr, "stage: %d\n", error); return 35; }
     if (calls || stage("exec-target", args, env, streams, directory) != EBUSY) return 36;
-    if (sibling) {
+    if (late) {
+        arm(3, staged, resumeSource);
+    } else if (sibling || contention) {
+        if (contention) arm(2, holding, resumeSource);
         dispatch_semaphore_signal(staged);
         dispatch_semaphore_wait(resumeSource, DISPATCH_TIME_FOREVER);
     }
@@ -110,11 +116,15 @@ int main(int argc, char **argv) {
         const char *mode = argc > 1 ? argv[1] : "";
         ordinary = argc == 2;
         shared = !strcmp(mode, "shared");
-        bool queued = !strcmp(mode, "dash-staged");
+        contention = !strcmp(mode, "dash-busy");
+        late = !strcmp(mode, "dash-late");
+        arm = dlsym(RTLD_DEFAULT, "arm_exec_contention");
+        if ((contention || late) && !arm) return 106;
+        bool queued = late || !strcmp(mode, "dash-staged");
         sibling = queued || !strcmp(mode, "sibling");
         overlap = !strcmp(mode, "overlap");
         bool handoff = !strcmp(mode, "dash-handoff");
-        bool dash = queued || handoff || !strcmp(mode, "dash");
+        bool dash = contention || queued || handoff || !strcmp(mode, "dash");
         if (dash) {
             // exec hands the only interpreter to its successor after returning.
             extern int numDashCommands;
@@ -162,9 +172,27 @@ int main(int argc, char **argv) {
         if (root < 0 || (ordinary ? ios_execv_async(source[0], source)
                                    : ios_start_registered_worker_root("exec-source", args))) return 71;
         int status = -1;
+        if (contention) {
+            if (dispatch_semaphore_wait(staged, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC))) {
+                int observed = -1;
+                pid_t waited = ios_full_waitpid(root, &observed, WNOHANG);
+                fprintf(stderr, "stage timeout: waited=%d status=%d\n", waited, WEXITSTATUS(observed));
+                return 109;
+            }
+            int same = open(".", O_RDONLY | O_DIRECTORY);
+            if (same < 0) return 107;
+            arm(1, holding, resumeSource);
+            if (ios_fchdir(same)) return 108;
+            close(same);
+        }
         if (sibling || overlap) {
             // Claim the current PID just before dispatch or while the replacement is live.
-            dispatch_semaphore_wait(staged, DISPATCH_TIME_FOREVER);
+            if (dispatch_semaphore_wait(staged, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC))) {
+                int observed = -1;
+                pid_t waited = ios_full_waitpid(root, &observed, WNOHANG);
+                fprintf(stderr, "stage timeout: waited=%d status=%d\n", waited, WEXITSTATUS(observed));
+                return 109;
+            }
             if (queued) {
                 // Supersede the staged exec before releasing its parser.
                 // The next launch holds the PID lock and needs the same slot.

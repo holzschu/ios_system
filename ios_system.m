@@ -666,6 +666,8 @@ static bool signalForegroundWindowChange(sessionParameters *session) {
 }
 
 extern pthread_mutex_t pid_mtx;
+extern bool ios_lockExecPid(pid_t pid);
+extern void ios_unlockPid(void);
 extern void ios_cleanupBegin(void);
 extern void ios_cleanupEnd(void);
 extern void ios_cleanupWait(void);
@@ -1094,7 +1096,7 @@ static void cleanup_function(void* parameters) {
         if (replacementSlot >= 0) releaseDashInterpreter(replacementSlot);
     }
     pthread_mutex_lock(&pid_mtx); // Someone else may have the lock, so we wait.
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
     if (!p->registeredRootImage && mustCloseStderr && !callerOwnsStream(p->stderr)) {
         ios_log("Closing stderr (mustCloseStderr): %d \n", fileno(p->stderr));
         int res = fclose(p->stderr);
@@ -2814,7 +2816,7 @@ int ios_fchdir(const int fd) {
     ios_cleanupWait(); // Don't chdir while a command is ending.
     pthread_mutex_lock(&pid_mtx);
     int result = changeDirectoryByDescriptor(fd);
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
     return result;
 }
 
@@ -2890,20 +2892,20 @@ int chdir(const char* path) {
     if (![NSFileManager.defaultManager fileExistsAtPath:newDir isDirectory:&isDir]) {
         errno = ENOENT; // No such file or directory
         // NSLog(@"Unlocking for thread %x in chdir (no such directory)\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         return -1;
     }
     if (!isDir) {
         errno = ENOTDIR; // Not a directory
         // NSLog(@"Unlocking for thread %x in chdir (not a directory)\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         return -1;
     }
     if (![NSFileManager.defaultManager isReadableFileAtPath:newDir] ||
         ![NSFileManager.defaultManager changeCurrentDirectoryPath:newDir]) {
         errno = EACCES; // Permission denied
         // NSLog(@"Unlocking for thread %x in chdir (not readable)\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         return -1;
     }
     
@@ -2918,7 +2920,7 @@ int chdir(const char* path) {
             strcpy(currentSession->currentDir, [resultDir UTF8String]);
         }
         // NSLog(@"Unlocking for thread %x in chdir (allowed)\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         errno = 0;
         return 0;
     }
@@ -2937,7 +2939,7 @@ int chdir(const char* path) {
         [NSFileManager.defaultManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
     }
     // NSLog(@"Unlocking for thread %lx in chdir (not allowed)\n", (unsigned long)pthread_self());
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
     return -1;
 }
 
@@ -4767,24 +4769,16 @@ int ios_stage_command_exec(const char *image, char *const argv[], char *const en
 extern void ios_adoptExecEnvironment(pid_t pid, char **variables, int count);
 static int runWorkerExec(functionParameters *root) {
     workerExec *next = root->replacement;
-    // A succeeding launcher can hold pid_mtx while waiting for this
-    // interpreter. Never wait behind it with a Dash slot reserved. Check
-    // ownership again under the lock before changing cwd or environment.
-    if (ios_currentPid() != root->pid) return 126;
-    ios_cleanupWait();
-    if (root->dashInterpreter || next->dashSlot >= 0) {
-        if (pthread_mutex_trylock(&pid_mtx) != 0) return 126;
-    } else {
-        pthread_mutex_lock(&pid_mtx);
-    }
+    // Stop waiting if a successor reserves a PID and needs this Dash slot.
+    if (!ios_lockExecPid(root->pid)) return 126;
     if (ios_currentPid() != root->pid || changeDirectoryByDescriptor(next->directory)) {
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         return 126;
     }
     ios_adoptExecEnvironment(root->pid, next->env, next->envc);
     next->env = NULL;
     next->envc = 0;
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
     // The interpreter has returned. Restore its handlers before releasing
     // its framework, even when the new entry lives in MAIN or SELF.
     void *previous = root->dlHandle;
