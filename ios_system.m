@@ -1203,15 +1203,6 @@ static void cleanup_function(void* parameters) {
     free(p->argv);
     if (!ownsDash) finishCommandImage(p, current_thread);
     // Keep parameters alive while the cancellation list still references them.
-    if (p->commandStarted && !p->storeMainThread && !p->asyncSpawn) {
-        pthread_mutex_lock(&auxiliaryMutex);
-        if (currentSession->lastThreadId == current_thread) {
-            // If no synchronous caller took ownership, no join will follow.
-            if (!currentSession->lastThreadClaimed) pthread_detach(current_thread);
-            currentSession->lastThreadId = NULL;
-        }
-        pthread_mutex_unlock(&auxiliaryMutex);
-    }
     if (p->restorePaneInput) ios_stopInteractive();
     if (p->commandStarted && backgroundCommand) {
         // If it's a background command, call ios_releaseBackgroundThread:
@@ -1229,6 +1220,17 @@ static void cleanup_function(void* parameters) {
     if (p->commandStarted) {
         pthread_t expectedMain = current_thread;
         atomic_compare_exchange_strong(&currentSession->mainThreadId, &expectedMain, (pthread_t)0);
+    }
+    // Keep the thread available to a synchronous join until cwd and PID
+    // restoration are complete, even if the primary command exits first.
+    if (p->commandStarted && !p->storeMainThread && !p->asyncSpawn) {
+        pthread_mutex_lock(&auxiliaryMutex);
+        if (currentSession->lastThreadId == current_thread) {
+            // If no synchronous caller took ownership, no join will follow.
+            if (!currentSession->lastThreadClaimed) pthread_detach(current_thread);
+            currentSession->lastThreadId = NULL;
+        }
+        pthread_mutex_unlock(&auxiliaryMutex);
     }
     ios_cleanupEnd();
     ios_log("returning from cleanup_function, session: %{public}s\n", (char*)currentSession->context);

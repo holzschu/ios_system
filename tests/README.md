@@ -139,6 +139,8 @@ xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Wall -W
 SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/owned-cancellation" "$out/run" join
 ```
 
+Build `auxiliary-wait.m` like `owned-cancellation.m` and run it without arguments or an interposer. It pauses the auxiliary inside Foundation during cwd restoration. A synchronous caller must wait until the auxiliary has restored the original PID. Expect `returned early=0 pid before=0 after=0`.
+
 Build `refused-coordination.m` the same way, with the Dash frameworks on the run path. Run it without arguments. The probe makes Foundation refuse a coordinated write before Dash starts. Expect `refused=1 status=126 SIGWINCH=preserved next=23`. The parent must still replace itself via `ios_stage_command_exec` and report `stage=0 replaced=1 status=17`. The next Dash invocation uses the only interpreter slot and exits 23.
 
 # Foreground command input
