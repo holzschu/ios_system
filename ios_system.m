@@ -691,6 +691,7 @@ static void clearRootThread(sessionParameters *session) {
 }
 extern pid_t ios_restoreCommandThread(pthread_t thread, bool background);
 extern void ios_completeCommandThread(pid_t pid, pthread_t thread);
+extern pid_t ios_releaseFailedReservation(void);
 extern void ios_releaseBackgroundThreadId(pid_t pid);
 extern void ios_storeThreadIdForPid(pid_t pid, pthread_t thread);
 extern pid_t ios_callerReservedPid(void);
@@ -827,18 +828,15 @@ static bool ownedCommandCancelled(functionParameters *parameters) {
 static void *run_function(void *parameters);
 static void cleanup_function(void *parameters);
 
-static void failOwnedCommand(functionParameters *parameters, int error) {
-    ios_storePidStatus(ios_currentPid(), 126);
-    // Release the allocated synthetic PID before cleanup waits on pid_mtx.
-    ios_storeThreadId(0);
+// The caller publishes completion once it has finished using the streams.
+static pid_t failOwnedCommand(functionParameters *parameters, int error) {
+    pid_t pid = ios_releaseFailedReservation();
     sessionParameters *session = parameters->session;
-    int cancellation;
-    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
     fprintf(parameters->stderr, "Cannot start native command: %s\n", strerror(error));
     parameters->argv_ref = parameters->argv;
     cleanup_function(parameters);
     session->global_errno = 126;
-    pthread_setcancelstate(cancellation, NULL);
+    return pid;
 }
 
 static int createOwnedCommand(volatile pthread_t *thread, functionParameters *parameters, bool auxiliary) {
@@ -863,7 +861,6 @@ static int createOwnedCommand(volatile pthread_t *thread, functionParameters *pa
         }
         pthread_mutex_unlock(&auxiliaryMutex);
     }
-    if (error) failOwnedCommand(parameters, error);
     return error;
 }
 
@@ -4851,7 +4848,15 @@ int ios_start_registered_worker_root(const char *image, char *const argv[]) {
     currentSession->numCommand = 1;
     volatile pthread_t thread = NULL;
     error = createOwnedCommand(&thread, params, false);
-    if (!error) pthread_detach(thread);
+    if (!error) {
+        pthread_detach(thread);
+    } else {
+        int cancellation;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
+        pid_t failed = failOwnedCommand(params, error);
+        ios_completeCommandThread(failed, (pthread_t)-1);
+        pthread_setcancelstate(cancellation, NULL);
+    }
     return error;
 
 reject:
@@ -4909,6 +4914,7 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
     ios_log("command = %{public}.*s%s pid= %d\n", COMMAND_LOG_ARGS(inputCmd), ios_currentPid());
 
     int dashCancellation = -1;
+    pid_t failedPid = -1;
     char* command;
     // The names of the files for stdin, stdout, stderr
     char* inputFileName = 0;
@@ -6086,6 +6092,7 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                 params->webAssemblyOrder = startedPreparingWebAssemblyCommand();
             // Command cleanup can free params before createOwnedCommand returns.
             const bool asyncSpawn = params->asyncSpawn;
+            __block int launchError = 0;
             if (currentSession->isMainThread) {
                 const bool shouldJoin = joinMainThread && !asyncSpawn;
                 params->storeRootThread = true;
@@ -6110,7 +6117,8 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                         entered = true;
                         currentSession->isMainThread = false;
                         params->storeMainThread = true;
-                        if (createOwnedCommand(&_tid, params, false) != 0) return;
+                        launchError = createOwnedCommand(&_tid, params, false);
+                        if (launchError) return;
                         // ios_storeThreadId(_tid);
                         if (!shouldJoin) pthread_detach(_tid); // a thread must be either joined or detached
                     }];
@@ -6118,11 +6126,10 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                     // thread can release the reserved interpreter in that case.
                     if (!entered) {
                         prepareOwnedCommand(params);
-                        int error = [coordinationError.domain isEqualToString:NSPOSIXErrorDomain]
+                        launchError = [coordinationError.domain isEqualToString:NSPOSIXErrorDomain] && coordinationError.code
                             ? (int)coordinationError.code : EIO;
-                        failOwnedCommand(params, error);
                     }
-                    if (shouldJoin && _tid) {
+                    if (!launchError && shouldJoin && _tid) {
                         joinCommand(_tid, dashCancellation, shellName, originalCommand);
                         dashCancellation = -1;
                     }
@@ -6131,7 +6138,8 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                     currentSession->isMainThread = false;
                     params->storeMainThread = true;
                     volatile pthread_t _tid = NULL;
-                    if (createOwnedCommand(&_tid, params, false) == 0) {
+                    launchError = createOwnedCommand(&_tid, params, false);
+                    if (!launchError) {
                         // ios_storeThreadId(_tid);
                         // Wait for this process to finish:
                         if (shouldJoin) {
@@ -6147,8 +6155,13 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                 ios_log("Starting command %{public}.*s%s, global_errno= %d\n", COMMAND_LOG_ARGS(command), currentSession->global_errno);
                 // Don't send signal if not in main thread. Also, don't join threads.
                 volatile pthread_t _tid_local = NULL;
-                if (createOwnedCommand(&_tid_local, params, !asyncSpawn) == 0 && asyncSpawn)
-                    pthread_detach(_tid_local);
+                launchError = createOwnedCommand(&_tid_local, params, !asyncSpawn);
+                if (!launchError && asyncSpawn) pthread_detach(_tid_local);
+            }
+            if (launchError) {
+                if (dashCancellation == -1)
+                    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &dashCancellation);
+                failedPid = failOwnedCommand(params, launchError);
             }
         } else {
             fprintf(params->stderr, "%s: command not found\n", argv[0]);
@@ -6183,7 +6196,7 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
     ios_log("returning from ios_system, global_errno= %d\n", currentSession->global_errno);
     free(shellName);
     free(originalCommand); // releases cmd, which was a strdup of inputCommand
-    if (dashCancellation != -1) pthread_setcancelstate(dashCancellation, NULL);
+    if (failedPid < 0 && dashCancellation != -1) pthread_setcancelstate(dashCancellation, NULL);
     // A pipeline reader can still be waiting for its producer to run.
     if (thread_stdin && !callerOwnsStream(thread_stdin) && ftrylockfile(thread_stdin) == 0) {
         fflush(thread_stdin);
@@ -6191,6 +6204,11 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
     }
     fflush(thread_stdout);
     fflush(thread_stderr);
+    if (failedPid >= 0) {
+        ios_completeCommandThread(failedPid, (pthread_t)-1);
+        pthread_setcancelstate(dashCancellation, NULL);
+        return 126;
+    }
     return currentSession->global_errno;
 }
 

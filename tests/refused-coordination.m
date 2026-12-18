@@ -5,9 +5,20 @@
 #import "ios_spawn.h"
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-static dispatch_semaphore_t launched;
+static dispatch_semaphore_t launched, diagnostic, checked;
+static pid_t refusedPid;
+
+static int pauseDiagnostic(void *unused, const char *bytes, int length) {
+    static bool paused;
+    if (paused) return length;
+    paused = true;
+    dispatch_semaphore_signal(diagnostic);
+    dispatch_semaphore_wait(checked, DISPATCH_TIME_FOREVER);
+    return length;
+}
 static int refused;
 static bool preserved;
 static int result, staged = -1;
@@ -33,9 +44,15 @@ int parent_main(int argc, char **argv) {
     Method method = class_getInstanceMethod(NSFileCoordinator.class,
         @selector(coordinateWritingItemAtURL:options:error:byAccessor:));
     IMP original = method_setImplementation(method, (IMP)denyWrite);
-    pid_t pid = ios_fork();
+    FILE *saved = thread_stderr;
+    FILE *capture = funopen(NULL, NULL, pauseDiagnostic, NULL, NULL);
+    if (!capture || setvbuf(capture, NULL, _IONBF, 0)) return 3;
+    thread_stderr = capture;
+    refusedPid = ios_fork();
     result = ios_system("dash -c true > /dev/null");
-    ios_waitpid(pid);
+    ios_waitpid(refusedPid);
+    thread_stderr = saved;
+    fclose(capture);
     method_setImplementation(method, original);
     struct sigaction action;
     preserved = sigaction(SIGWINCH, NULL, &action) == 0 && action.sa_handler == resize;
@@ -58,12 +75,18 @@ int main(void) {
         extern int numDashCommands;
         numDashCommands = 1;
         launched = dispatch_semaphore_create(0);
+        diagnostic = dispatch_semaphore_create(0);
+        checked = dispatch_semaphore_create(0);
         replaceCommand(@"refusal-parent", @"parent_main", false);
         replaceCommand(@"refusal-replacement", @"replacement_main", false);
         joinMainThread = false;
         pid_t parent = ios_fork();
         ios_system("refusal-parent");
         dispatch_semaphore_signal(launched);
+        dispatch_semaphore_wait(diagnostic, DISPATCH_TIME_FOREVER);
+        pid_t early = ios_full_waitpid(refusedPid, NULL, WNOHANG);
+        dispatch_semaphore_signal(checked);
+        fprintf(stderr, "waitpid during refusal diagnostic=%d\n", early);
         int status = -1;
         if (ios_full_waitpid(parent, &status, 0) != parent) return 2;
         int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -75,6 +98,6 @@ int main(void) {
         fprintf(stderr, "refused=%d status=%d SIGWINCH=%s next=%d\n",
                 refused, result, preserved ? "preserved" : "lost", reused);
         fprintf(stderr, "stage=%d replaced=%d status=%d\n", staged, replaced, code);
-        return !(staged == 0 && replaced && code == 17 && refused == 1 && result == 126 && preserved && reused == 23);
+        return !(early == 0 && staged == 0 && replaced && code == 17 && refused == 1 && result == 126 && preserved && reused == 23);
     }
 }

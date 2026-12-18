@@ -446,6 +446,19 @@ pid_t ios_callerReservedPid(void) {
         ? current_pid : -1;
 }
 
+// A failed launch still owns its reserved slot until diagnostics and
+// cleanup finish. Drop the admission lock now so cleanup can proceed.
+__attribute__((visibility("hidden")))
+pid_t ios_releaseFailedReservation(void) {
+    pid_t pid = ios_callerReservedPid();
+    if (pid < 0) return -1;
+    ios_storePidStatus(pid, 126);
+    ios_restoreParentPid(pid);
+    atomic_store(&ordinaryReservationOwner, NULL);
+    ios_unlockPid();
+    return pid;
+}
+
 inline void ios_storeThreadId(pthread_t thread) {
     ios_storeThreadIdForPid(current_pid, thread);
 }

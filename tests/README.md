@@ -149,7 +149,7 @@ SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIM
 SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/auxiliary-wait" completion
 ```
 
-Build `refused-coordination.m` the same way, with the Dash frameworks on the run path. Run it without arguments. The probe makes Foundation refuse a coordinated write before Dash starts. Expect `refused=1 status=126 SIGWINCH=preserved next=23`. The parent must still replace itself via `ios_stage_command_exec` and report `stage=0 replaced=1 status=17`. The next Dash invocation uses the only interpreter slot and exits 23.
+Build `refused-coordination.m` the same way, with the Dash frameworks on the run path. Run it without arguments. The probe makes Foundation refuse a coordinated write before Dash starts. The caller waits while the diagnostic stream is blocked. Expect `waitpid during refusal diagnostic=0` and `refused=1 status=126 SIGWINCH=preserved next=23`. The parent must still replace itself via `ios_stage_command_exec` and report `stage=0 replaced=1 status=17`. The next Dash invocation uses the only interpreter slot and exits 23.
 
 # Foreground command input
 
