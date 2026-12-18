@@ -1221,6 +1221,9 @@ static void cleanup_function(void* parameters) {
         pthread_t expectedMain = current_thread;
         atomic_compare_exchange_strong(&currentSession->mainThreadId, &expectedMain, (pthread_t)0);
     }
+    // A caller can skip the join and release its context once the handle is gone.
+    // The public lifecycle has no synchronization point inside this diagnostic.
+    ios_log("returning from cleanup_function, session: %{public}s\n", (char*)currentSession->context);
     // Keep the thread available to a synchronous join until cwd and PID
     // restoration are complete, even if the primary command exits first.
     if (p->commandStarted && !p->storeMainThread && !p->asyncSpawn) {
@@ -1232,7 +1235,6 @@ static void cleanup_function(void* parameters) {
         }
         pthread_mutex_unlock(&auxiliaryMutex);
     }
-    ios_log("returning from cleanup_function, session: %{public}s\n", (char*)currentSession->context);
     // A caller can close the session as soon as waitpid reports completion.
     ios_completeCommandThread(retiring, current_thread);
     ios_cleanupEnd();
