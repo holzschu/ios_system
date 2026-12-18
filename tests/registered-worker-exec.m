@@ -25,8 +25,8 @@ int exec_hold(int argc, char **argv) {
     return 0;
 }
 
-static int launchHold(void) {
-    char *args[] = {"image-hold", NULL};
+static int launchHold(bool dash) {
+    char *args[] = {dash ? "dash" : "image-hold", dash ? "hold" : NULL, NULL};
     pid_t pid = ios_fork();
     if (pid < 0 || ios_execv_async(args[0], args)) return -1;
     dispatch_semaphore_wait(holding, DISPATCH_TIME_FOREVER);
@@ -103,7 +103,8 @@ int main(int argc, char **argv) {
         shared = !strcmp(mode, "shared");
         sibling = !strcmp(mode, "sibling");
         overlap = !strcmp(mode, "overlap");
-        bool dash = !strcmp(mode, "dash");
+        bool handoff = !strcmp(mode, "dash-handoff");
+        bool dash = handoff || !strcmp(mode, "dash");
         if (dash) {
             // exec hands the only interpreter to its successor after returning.
             extern int numDashCommands;
@@ -138,9 +139,12 @@ int main(int argc, char **argv) {
         int streams[] = {STDIN_FILENO, output[1], STDERR_FILENO};
         if (stage("exec-target", args, env, streams, directory) != ESRCH) return 70;
         if (pipe(disconnected) || close(disconnected[0])) return 75;
-        pid_t holder = shared ? launchHold() : -1;
-        if (shared && holder < 0) return 83;
+        pid_t holder = shared || handoff ? launchHold(handoff) : -1;
+        if ((shared || handoff) && holder < 0) return 83;
         root = ios_fork();
+        // The retiring shell must release the only slot while the next
+        // launcher still owns its pending PID reservation.
+        if (handoff) dispatch_semaphore_signal(finish);
         char *source[] = {dash ? "dash" : (useImage ? "image-source" : "exec-source"), NULL};
         if (root < 0 || (ordinary ? ios_execv_async(source[0], source)
                                    : ios_start_registered_worker_root("exec-source", args))) return 71;
@@ -148,7 +152,7 @@ int main(int argc, char **argv) {
         if (sibling || overlap) {
             // Claim the current PID just before dispatch or while the replacement is live.
             dispatch_semaphore_wait(staged, DISPATCH_TIME_FOREVER);
-            holder = launchHold();
+            holder = launchHold(false);
             if (holder < 0) return 90;
             dispatch_semaphore_signal(resumeSource);
         }
@@ -167,6 +171,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "root status=%d calls=%d\n", status, calls);
             return 72;
         }
+        if (handoff) ios_waitpid(holder);
         if (shared || overlap) {
             dispatch_semaphore_signal(finish);
             ios_waitpid(holder);

@@ -256,10 +256,11 @@ static int reserveDashInterpreter(bool wait) {
     pthread_mutex_lock(&dashMutex);
     int limit = MIN(numDashCommands, MaxDashCommands);
     while (limit > 0) {
-        int slot = currentDashCommand < limit ? currentDashCommand++ : 0;
-        while (slot < limit && dashIsRunning[slot]) slot++;
-        if (slot < limit) {
+        for (int i = 0; i < limit; i++) {
+            int slot = (currentDashCommand + i) % limit;
+            if (dashIsRunning[slot]) continue;
             dashIsRunning[slot] = true;
+            currentDashCommand = (slot + 1) % limit;
             pthread_mutex_unlock(&dashMutex);
             return slot;
         }
@@ -958,6 +959,23 @@ static void closeCommandImage(void *handle) {
         handle != RTLD_DEFAULT && handle != RTLD_NEXT) dlclose(handle);
 }
 
+static void finishCommandImage(functionParameters *p, pthread_t current_thread) {
+    pthread_mutex_lock(&commandSignalMutex);
+    bool sharedImageIsRunning = false;
+    bool restoredWindowSignal = detachCommandImage(p, &sharedImageIsRunning);
+    // Reset SIGWINCH when the root/main thread ends, unless a shared command or restored host handler still owns it.
+    // Do this before another command can join this image and install its handler.
+    if (!restoredWindowSignal && !sharedImageIsRunning &&
+        (currentSession->current_command_root_thread == current_thread || currentSession->mainThreadId == current_thread)) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_DFL;
+        sigaction(SIGWINCH, &sa, NULL);
+    }
+    pthread_mutex_unlock(&commandSignalMutex);
+    closeCommandImage(p->dlHandle);
+}
+
 static void cleanup_function(void* parameters) {
     // This function is called when pthread_exit() or ios_kill() is called
     pthread_t current_thread = pthread_self();
@@ -1046,6 +1064,14 @@ static void cleanup_function(void* parameters) {
     // Some programs stop waiting as soon as stdout/stderr close (which makes sense)
     // This fclose does close the fileno, but I find it re-opened later.
     ios_cleanupBegin();
+    // A launcher waiting for the last Dash slot can own pid_mtx.
+    // Retire the parser and its handlers before crossing that barrier.
+    bool ownsDash = p->dashInterpreter || replacementSlot >= 0;
+    if (ownsDash) {
+        finishCommandImage(p, current_thread);
+        if (p->dashInterpreter) releaseDashInterpreter(p->numInterpreter);
+        if (replacementSlot >= 0) releaseDashInterpreter(replacementSlot);
+    }
     pthread_mutex_lock(&pid_mtx); // Someone else may have the lock, so we wait.
     pthread_mutex_unlock(&pid_mtx);
     if (!p->registeredRootImage && mustCloseStderr && !callerOwnsStream(p->stderr)) {
@@ -1155,22 +1181,7 @@ static void cleanup_function(void* parameters) {
     for (int i = 0; i < p->argc; i++) free(p->argv_ref[i]);
     if (p->argv_ref != p->argv) free(p->argv_ref);
     free(p->argv);
-    pthread_mutex_lock(&commandSignalMutex);
-    bool sharedImageIsRunning = false;
-    bool restoredWindowSignal = detachCommandImage(p, &sharedImageIsRunning);
-    // Reset SIGWINCH when the root/main thread ends, unless a shared command or restored host handler still owns it.
-    // Do this before another command can join this image and install its handler.
-    if (!restoredWindowSignal && !sharedImageIsRunning &&
-        (currentSession->current_command_root_thread == current_thread || currentSession->mainThreadId == current_thread)) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = SIG_DFL;
-        sigaction(SIGWINCH, &sa, NULL);
-    }
-    pthread_mutex_unlock(&commandSignalMutex);
-    closeCommandImage(p->dlHandle);
-    if (p->dashInterpreter) releaseDashInterpreter(p->numInterpreter);
-    if (replacementSlot >= 0) releaseDashInterpreter(replacementSlot);
+    if (!ownsDash) finishCommandImage(p, current_thread);
     // Keep parameters alive while the cancellation list still references them.
     if (isLastThread) {
         ios_log("Terminating lastthread of currentSession %p lastThreadId %p pid: %d\n", current_thread, currentSession->lastThreadId, ios_currentPid());

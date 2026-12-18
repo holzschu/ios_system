@@ -17,7 +17,7 @@ plutil -insert image-hold -json '["@rpath/Source.framework/Source","image_entry"
 plutil -insert image-target -json '["Target.framework/Target","image_entry","","none"]' "$dir/commandDictionary.plist"
 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Wall -Wextra -Werror -fobjc-arc -Wl,-export_dynamic -I . -I ios_system -F "$framework" -framework ios_system -framework Foundation -Wl,-rpath,"$framework" -Wl,-rpath,@executable_path/Frameworks tests/registered-worker-exec.m -o "$dir/probe"
 xcrun simctl spawn "$sid" "$dir/probe"
-for mode in command main framework shared sibling overlap dash; do
+for mode in command main framework shared sibling overlap dash dash-handoff; do
   xcrun simctl spawn "$sid" "$dir/probe" "$mode"
   echo "$mode passed"
 done
