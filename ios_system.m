@@ -382,6 +382,10 @@ NSString *ios_getLogicalPWD(const void* sessionId) {
 #undef getenv
 static bool signalForegroundWindowChange(sessionParameters *session);
 
+// An auxiliary can finish before pthread_create returns. Serialize publication
+// with its cleanup and signal delivery, never with the join.
+static pthread_mutex_t auxiliaryMutex = PTHREAD_MUTEX_INITIALIZER;
+
 void ios_setWindowSize(int width, int height, const void* sessionId) {
     // You can set the window size for a session that is not currently running (e.g. because "sh_session" is running).
     // So we set it without calling ios_switchSession:
@@ -403,10 +407,13 @@ void ios_setWindowSize(int width, int height, const void* sessionId) {
     if (resizedSession->current_command_root_thread != NULL) {
         pthread_kill(resizedSession->current_command_root_thread, SIGWINCH);
     }
+    // A snapshot alone cannot keep the auxiliary alive until pthread_kill.
+    pthread_mutex_lock(&auxiliaryMutex);
     pthread_t lastThread = resizedSession->lastThreadId;
     if (lastThread != NULL) {
         pthread_kill(lastThread, SIGWINCH);
     }
+    pthread_mutex_unlock(&auxiliaryMutex);
     pthread_t mainThread = resizedSession->mainThreadId; // one load: cleanup_function can clear it in between
     if (mainThread != NULL) {
         pthread_kill(mainThread, SIGWINCH);
@@ -832,10 +839,6 @@ static void failOwnedCommand(functionParameters *parameters, int error) {
     session->global_errno = 126;
     pthread_setcancelstate(cancellation, NULL);
 }
-
-// An auxiliary can finish before pthread_create returns. Serialize publication
-// with its cleanup and the synchronous caller's claim, never with the join.
-static pthread_mutex_t auxiliaryMutex = PTHREAD_MUTEX_INITIALIZER;
 
 static int createOwnedCommand(volatile pthread_t *thread, functionParameters *parameters, bool auxiliary) {
     prepareOwnedCommand(parameters);

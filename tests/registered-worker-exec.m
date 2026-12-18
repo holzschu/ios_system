@@ -3,6 +3,7 @@
 #include "ios_pid_slots.h"
 #include <dlfcn.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -179,11 +180,14 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "stage timeout: waited=%d status=%d\n", waited, WEXITSTATUS(observed));
                 return 109;
             }
-            int same = open(".", O_RDONLY | O_DIRECTORY);
-            if (same < 0) return 107;
+            // The replacement must return to the staged directory and find
+            // witness, even if an intervening cwd change moved elsewhere.
+            if (mkdirat(directory, "other", 0700)) return 107;
+            int other = openat(directory, "other", O_RDONLY | O_DIRECTORY);
+            if (other < 0) return 107;
             arm(1, holding, resumeSource);
-            if (ios_fchdir(same)) return 108;
-            close(same);
+            if (ios_fchdir(other)) return 108;
+            close(other);
         }
         if (sibling || overlap) {
             // Claim the current PID just before dispatch or while the replacement is live.
@@ -259,6 +263,7 @@ int main(int argc, char **argv) {
         close(output[0]);
         close(disconnected[1]);
         if (brokenPipe) { fputs("SIGPIPE during cleanup\n", stderr); return 77; }
+        if (contention && unlinkat(directory, "other", AT_REMOVEDIR)) return 110;
         unlinkat(directory, "witness", 0);
         close(directory);
         rmdir(dir.fileSystemRepresentation);

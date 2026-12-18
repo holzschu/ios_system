@@ -1,5 +1,7 @@
 // Observe successful OS teardown of the blocked command after caller cancellation.
+#include <dispatch/dispatch.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 
 static _Atomic(pthread_t) watched;
@@ -8,9 +10,34 @@ static atomic_int releases;
 void watch_command_thread(void) { atomic_store(&watched, pthread_self()); }
 int command_thread_releases(void) { return atomic_load(&releases); }
 
+// Pause at the OS signal boundary while the target finishes cleanup.
+static dispatch_semaphore_t resumeCleanup, detached;
+static atomic_int resizeResult;
+
+void watch_resize(dispatch_semaphore_t resume) {
+    resumeCleanup = resume;
+    detached = dispatch_semaphore_create(0);
+    watch_command_thread();
+}
+
+int resize_result(void) { return atomic_load(&resizeResult); }
+
+static int observeKill(pthread_t thread, int sig) {
+    int result = pthread_kill(thread, sig);
+    if (sig == SIGWINCH && thread == atomic_load(&watched) && resumeCleanup) {
+        dispatch_semaphore_signal(resumeCleanup);
+        long timeout = dispatch_semaphore_wait(detached, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC));
+        atomic_store(&resizeResult, !result && timeout ? 1 : -1);
+    }
+    return result;
+}
+
 static int observeDetach(pthread_t thread) {
     int result = pthread_detach(thread);
-    if (!result && thread == atomic_load(&watched)) atomic_fetch_add(&releases, 1);
+    if (!result && thread == atomic_load(&watched)) {
+        atomic_fetch_add(&releases, 1);
+        if (detached) dispatch_semaphore_signal(detached);
+    }
     return result;
 }
 
@@ -24,6 +51,7 @@ __attribute__((used, section("__DATA,__interpose"))) static struct {
     const void *replacement;
     const void *original;
 } hooks[] = {
+    {(const void *)observeKill, (const void *)pthread_kill},
     {(const void *)observeDetach, (const void *)pthread_detach},
     {(const void *)observeJoin, (const void *)pthread_join},
 };
