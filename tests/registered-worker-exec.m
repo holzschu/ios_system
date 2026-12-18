@@ -103,7 +103,14 @@ int main(int argc, char **argv) {
         shared = !strcmp(mode, "shared");
         sibling = !strcmp(mode, "sibling");
         overlap = !strcmp(mode, "overlap");
-        useImage = shared || !strcmp(mode, "framework") || !strcmp(mode, "main");
+        bool dash = !strcmp(mode, "dash");
+        if (dash) {
+            // exec hands the only interpreter to its successor after returning.
+            extern int numDashCommands;
+            numDashCommands = 1;
+            target = "dash";
+        }
+        useImage = dash || shared || !strcmp(mode, "framework") || !strcmp(mode, "main");
         if (shared || !strcmp(mode, "framework")) target = "image-target";
         if (signal(SIGUSR1, SIG_IGN) == SIG_ERR) return 82;
         staged = dispatch_semaphore_create(0);
@@ -134,7 +141,7 @@ int main(int argc, char **argv) {
         pid_t holder = shared ? launchHold() : -1;
         if (shared && holder < 0) return 83;
         root = ios_fork();
-        char *source[] = {useImage ? "image-source" : "exec-source", NULL};
+        char *source[] = {dash ? "dash" : (useImage ? "image-source" : "exec-source"), NULL};
         if (root < 0 || (ordinary ? ios_execv_async(source[0], source)
                                    : ios_start_registered_worker_root("exec-source", args))) return 71;
         int status = -1;
