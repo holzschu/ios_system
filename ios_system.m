@@ -880,8 +880,10 @@ void ashell_wait_owned_streams(void *registration) {
 
 void ashell_unregister_owned_streams(void **registration) {
     if (!registration || !*registration) return;
-    ashell_wait_owned_streams(*registration);
+    ownedStreams *registrationEntry = *registration;
     pthread_mutex_lock(&ownedStreamsMutex);
+    pthread_cleanup_push(unlockOwnedStreams, &ownedStreamsMutex);
+    while (registrationEntry->active) pthread_cond_wait(&registrationEntry->idle, &ownedStreamsMutex);
     ownedStreams **entry = &registeredStreams;
     while (*entry && *entry != *registration) entry = &(*entry)->next;
     if (*entry) {
@@ -890,7 +892,7 @@ void ashell_unregister_owned_streams(void **registration) {
         pthread_cond_destroy(&removed->idle);
         free(removed);
     }
-    pthread_mutex_unlock(&ownedStreamsMutex);
+    pthread_cleanup_pop(1);
     *registration = NULL;
 }
 
@@ -4912,39 +4914,51 @@ static void joinCommand(pthread_t thread, int cancellation, char *shellName, cha
 
 // The command may finish before the dispatching thread flushes its own
 // streams. Keep those registrations busy through the return or cancellation.
-static void finishDispatchStreams(void *context) {
-    ownedStreams **owners = context;
-    pthread_mutex_lock(&ownedStreamsMutex);
+typedef struct {
+    FILE *streams[3];
+    ownedStreams *firstOwner;
+} dispatchStreams;
+
+static bool matchesDispatchStreams(const dispatchStreams *dispatch, const ownedStreams *entry) {
     for (int i = 0; i < 3; i++)
-        if (owners[i] && --owners[i]->active == 0)
-            pthread_cond_broadcast(&owners[i]->idle);
+        if (dispatch->streams[i] == entry->streams[0] || dispatch->streams[i] == entry->streams[1] ||
+            dispatch->streams[i] == entry->streams[2]) return true;
+    return false;
+}
+
+static void finishDispatchStreams(void *context) {
+    dispatchStreams *dispatch = context;
+    pthread_mutex_lock(&ownedStreamsMutex);
+    // New registrations are prepended, and retained entries cannot be removed.
+    // Start at the first retained entry to revisit only registrations present at dispatch.
+    for (ownedStreams *entry = dispatch->firstOwner; entry; entry = entry->next)
+        if (matchesDispatchStreams(dispatch, entry) && --entry->active == 0)
+            pthread_cond_broadcast(&entry->idle);
     pthread_mutex_unlock(&ownedStreamsMutex);
 }
 
 static int dispatchWithStreams(const char *inputCmd, char *const shellArgv[]);
 
 static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
-    FILE *streams[] = {
-        thread_stdin ?: (currentSession ? currentSession->stdin : NULL),
-        thread_stdout ?: (currentSession ? currentSession->stdout : NULL),
-        thread_stderr ?: (currentSession ? currentSession->stderr : NULL),
+    dispatchStreams dispatch = {
+        .streams = {
+            thread_stdin ?: (currentSession ? currentSession->stdin : NULL),
+            thread_stdout ?: (currentSession ? currentSession->stdout : NULL),
+            thread_stderr ?: (currentSession ? currentSession->stderr : NULL),
+        },
     };
-    ownedStreams *owners[3] = {0};
     pthread_mutex_lock(&ownedStreamsMutex);
     for (ownedStreams *entry = registeredStreams; entry; entry = entry->next) {
-        for (int i = 0; i < 3; i++) {
-            if (owners[i]) continue;
-            if (streams[i] == entry->streams[0] || streams[i] == entry->streams[1] || streams[i] == entry->streams[2]) {
-                owners[i] = entry;
-                entry->active++;
-            }
+        if (matchesDispatchStreams(&dispatch, entry)) {
+            if (!dispatch.firstOwner) dispatch.firstOwner = entry;
+            entry->active++;
         }
     }
     pthread_mutex_unlock(&ownedStreamsMutex);
-    if (!owners[0] && !owners[1] && !owners[2]) return dispatchWithStreams(inputCmd, shellArgv);
+    if (!dispatch.firstOwner) return dispatchWithStreams(inputCmd, shellArgv);
 
     int result;
-    pthread_cleanup_push(finishDispatchStreams, owners);
+    pthread_cleanup_push(finishDispatchStreams, &dispatch);
     result = dispatchWithStreams(inputCmd, shellArgv);
     pthread_cleanup_pop(1);
     return result;

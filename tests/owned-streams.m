@@ -30,10 +30,19 @@ int main(int argc, char **argv) {
         void (*waitStreams)(void *) = dlsym(RTLD_DEFAULT, "ashell_wait_owned_streams");
         void (*unregisterStreams)(void **) = dlsym(RTLD_DEFAULT, "ashell_unregister_owned_streams");
         void *registration = NULL;
+        bool overlap = argc == 2 && !strcmp(argv[1], "overlap");
+        FILE *olderInput = NULL, *olderError = NULL;
+        void *olderRegistration = NULL;
+        if (overlap) {
+            olderInput = tmpfile();
+            olderError = tmpfile();
+            if (!olderInput || !olderError || !registerStreams || !waitStreams || !unregisterStreams ||
+                registerStreams(olderInput, output, olderError, &olderRegistration)) return 2;
+        }
         if (registerStreams && (!waitStreams || !unregisterStreams || registerStreams(input, output, error, &registration))) return 2;
         ios_setStreams(input, output, error);
         replaceCommand(@"sh", @"stream_shell_main", false);
-        if (argc == 2 && !strcmp(argv[1], "async")) {
+        if (overlap || (argc == 2 && !strcmp(argv[1], "async"))) {
             void (*watch)(FILE *, dispatch_semaphore_t, dispatch_semaphore_t) = dlsym(RTLD_DEFAULT, "watch_flush");
             if (!watch || !waitStreams) return 2;
             joinMainThread = false;
@@ -41,6 +50,7 @@ int main(int argc, char **argv) {
             dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
             dispatch_semaphore_t flushing = dispatch_semaphore_create(0);
             dispatch_semaphore_t resume = dispatch_semaphore_create(0);
+            dispatch_semaphore_t waiting = dispatch_semaphore_create(0);
             dispatch_semaphore_t idle = dispatch_semaphore_create(0);
             __block pid_t pid;
             dispatch_group_async(group, queue, ^{
@@ -52,13 +62,21 @@ int main(int argc, char **argv) {
             dispatch_semaphore_wait(flushing, DISPATCH_TIME_FOREVER);
             ios_waitpid(pid);
             dispatch_group_async(group, queue, ^{
-                waitStreams(registration);
+                dispatch_semaphore_signal(waiting);
+                waitStreams(overlap ? olderRegistration : registration);
                 dispatch_semaphore_signal(idle);
             });
+            dispatch_semaphore_wait(waiting, DISPATCH_TIME_FOREVER);
             bool early = !dispatch_semaphore_wait(idle, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC));
             dispatch_semaphore_signal(resume);
             dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-            fprintf(stderr, "streams idle during dispatch flush=%d\n", early);
+            fprintf(stderr, "%sstreams idle during dispatch flush=%d\n", overlap ? "older " : "", early);
+            if (overlap) {
+                unregisterStreams(&olderRegistration);
+                int inputClosed = fclose(olderInput);
+                int errorClosed = fclose(olderError);
+                if (inputClosed || errorClosed) return 1;
+            }
             if (early) return 1;
         } else {
             joinMainThread = true;
