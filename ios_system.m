@@ -965,7 +965,8 @@ static void finishCommandImage(functionParameters *p, pthread_t current_thread) 
     bool restoredWindowSignal = detachCommandImage(p, &sharedImageIsRunning);
     // Reset SIGWINCH when the root/main thread ends, unless a shared command or restored host handler still owns it.
     // Do this before another command can join this image and install its handler.
-    if (!restoredWindowSignal && !sharedImageIsRunning &&
+    // A refused launch runs cleanup on the caller, which still owns its handler.
+    if (p->commandStarted && !restoredWindowSignal && !sharedImageIsRunning &&
         (currentSession->current_command_root_thread == current_thread || currentSession->mainThreadId == current_thread)) {
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
@@ -4844,6 +4845,33 @@ int ios_system(const char *inputCmd) {
     return dispatchCommand(inputCmd, NULL);
 }
 
+// A cancelled pthread_join leaves the target joinable. The child still owns
+// its command and streams, but no caller remains to reap it or reset the session.
+struct commandJoin {
+    pthread_t thread;
+    char *shellName, *originalCommand;
+};
+
+static void abandonCommandJoin(void *context) {
+    struct commandJoin *join = context;
+    pthread_detach(join->thread);
+    currentSession->isMainThread = true;
+    free(join->shellName);
+    free(join->originalCommand);
+}
+
+static void joinCommand(pthread_t thread, int cancellation, char *shellName, char *originalCommand) {
+    struct commandJoin join = {thread, shellName, originalCommand};
+    pthread_cleanup_push(abandonCommandJoin, &join);
+    if (cancellation != -1) pthread_setcancelstate(cancellation, NULL);
+    pthread_join(thread, NULL);
+    join.thread = currentSession->lastThreadId;
+    if (join.thread) pthread_join(join.thread, NULL);
+    pthread_cleanup_pop(0);
+    currentSession->lastThreadId = 0;
+    clearRootThread(currentSession);
+}
+
 static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
     ios_log("command = %{public}.*s%s pid= %d\n", COMMAND_LOG_ARGS(inputCmd), ios_currentPid());
 
@@ -6061,16 +6089,10 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                             ? (int)coordinationError.code : EIO;
                         failOwnedCommand(params, error);
                     }
-                    // Wait for this process to finish:
-					if (shouldJoin && (_tid != NULL)) {
-						if (dashCancellation != -1) pthread_setcancelstate(dashCancellation, NULL);
-						dashCancellation = -1;
-						pthread_join(_tid, NULL);
-						// If there are auxiliary process, also wait for them:
-						if (currentSession->lastThreadId > 0) pthread_join(currentSession->lastThreadId, NULL);
-						currentSession->lastThreadId = 0;
-						clearRootThread(currentSession);
-					}
+                    if (shouldJoin && _tid) {
+                        joinCommand(_tid, dashCancellation, shellName, originalCommand);
+                        dashCancellation = -1;
+                    }
                     currentSession->isMainThread = true;
                 } else {
                     currentSession->isMainThread = false;
@@ -6080,13 +6102,8 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                         // ios_storeThreadId(_tid);
                         // Wait for this process to finish:
                         if (shouldJoin) {
-                            if (dashCancellation != -1) pthread_setcancelstate(dashCancellation, NULL);
+                            joinCommand(_tid, dashCancellation, shellName, originalCommand);
                             dashCancellation = -1;
-                            pthread_join(_tid, NULL);
-                            // If there are auxiliary process, also wait for them:
-                            if (currentSession->lastThreadId > 0) pthread_join(currentSession->lastThreadId, NULL);
-                            currentSession->lastThreadId = 0;
-                            clearRootThread(currentSession);
                         } else {
                             pthread_detach(_tid); // a thread must be either joined or detached
                         }

@@ -129,6 +129,10 @@ Against the caller-owned-stream baseline without cancellation, the same executab
 
 With the Dash frameworks on the probe’s run path, append `dash` to the probe invocation to cancel a nested shell while the only interpreter is busy. The next `ios_fork` and Dash command must complete and print exactly `NEXT` followed by a newline. Without launch protection the parent can deadlock on the PID lock during cancellation.
 
+Append `join` instead to cancel a synchronous caller while its Dash child is still running. The caller must exit before the child is released. After the child finishes, the next command in the same session must finish before `ios_system` returns.
+
+Build `refused-coordination.m` the same way, with the Dash frameworks on the run path. Run it without arguments. The probe makes Foundation refuse a coordinated write before Dash starts. Expect `refused=1 status=126 SIGWINCH=preserved next=23`. The last status comes from a second command using the only interpreter slot.
+
 # Foreground command input
 
 `input-lease.m` lends a pipe to a native command while keeping a separate command-tree registration. It sends `INPUT\n` and EOF, waits through cleanup, closes the input itself and checks that a subsequent command produces the exact combined `INPUT\nNEXT\n`. The same executable resolves `ashell_register_command_input` with `dlsym` and runs against the cancellation prerequisite without that API.

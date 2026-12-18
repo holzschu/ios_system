@@ -3,13 +3,30 @@
 #import "ios_system.h"
 #include <dlfcn.h>
 #include <signal.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 static int readyPipe[2];
-static bool dashWait;
+static bool dashWait, joinWait;
+static atomic_bool nextFinished;
+static dispatch_semaphore_t finishChild;
+
+static void *launchShell(void *context) {
+    @autoreleasepool {
+        ios_switchSession(context);
+        ios_system("dash -c owned-child");
+        pthread_testcancel();
+    }
+    return NULL;
+}
 
 int owned_child_main(int argc, char **argv) {
     if (write(readyPipe[1], "READY", 5) != 5) return 1;
+    if (joinWait) {
+        dispatch_semaphore_wait(finishChild, DISPATCH_TIME_FOREVER);
+        return 0;
+    }
     sleep(60);
     fputs("CHILD_WAS_NOT_CANCELLED\n", thread_stdout);
     return 0;
@@ -29,6 +46,10 @@ int owned_parent_main(int argc, char **argv) {
 }
 
 int owned_next_main(int argc, char **argv) {
+    if (joinWait) {
+        usleep(100000);
+        atomic_store(&nextFinished, true);
+    }
     return fputs("NEXT\n", thread_stdout) == EOF ? 1 : 0;
 }
 
@@ -41,7 +62,8 @@ static void timedOut(int signal) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         dashWait = argc == 3 && !strcmp(argv[2], "dash");
-        if ((!dashWait && argc != 2) || chdir(argv[1]) || pipe(readyPipe)) return 2;
+        joinWait = argc == 3 && !strcmp(argv[2], "join");
+        if ((!dashWait && !joinWait && argc != 2) || chdir(argv[1]) || pipe(readyPipe)) return 2;
         if (dashWait) {
             extern int numDashCommands;
             numDashCommands = 1;
@@ -49,7 +71,8 @@ int main(int argc, char **argv) {
         signal(SIGALRM, timedOut);
         alarm(5);
         initializeEnvironment();
-        ios_switchSession("owned-cancellation-probe");
+        char session[] = "owned-cancellation-probe";
+        ios_switchSession(session);
         FILE *input = tmpfile(), *output = tmpfile(), *error = tmpfile();
         if (!input || !output || !error) return 2;
         void *registration = NULL;
@@ -59,9 +82,16 @@ int main(int argc, char **argv) {
         replaceCommand(@"owned-parent", @"owned_parent_main", false);
         replaceCommand(@"owned-child", @"owned_child_main", false);
         replaceCommand(@"owned-next", @"owned_next_main", false);
-        joinMainThread = false;
-        pid_t parent = ios_fork();
-        ios_system(dashWait ? "dash -c owned-parent" : "owned-parent");
+        joinMainThread = joinWait;
+        pthread_t caller;
+        pid_t parent = -1;
+        if (joinWait) {
+            finishChild = dispatch_semaphore_create(0);
+            if (pthread_create(&caller, NULL, launchShell, session)) return 2;
+        } else {
+            parent = ios_fork();
+            ios_system(dashWait ? "dash -c owned-parent" : "owned-parent");
+        }
         char ready[5];
         size_t count = 0;
         while (count < sizeof(ready)) {
@@ -70,9 +100,18 @@ int main(int argc, char **argv) {
             count += received;
         }
         if (memcmp(ready, "READY", sizeof(ready))) return 2;
-        if (dashWait) usleep(100000);
-        if (cancelStreams && cancelStreams(registration)) return 1;
-        ios_waitpid(parent);
+        if (joinWait) {
+            // The caller is joining the shell while the shell waits for its child.
+            if (pthread_cancel(caller)) return 2;
+            void *result;
+            if (pthread_join(caller, &result) || result != PTHREAD_CANCELED) return 1;
+            // Cancellation of the caller must not wait for the child to exit.
+            dispatch_semaphore_signal(finishChild);
+        } else {
+            if (dashWait) usleep(100000);
+            if (cancelStreams && cancelStreams(registration)) return 1;
+            ios_waitpid(parent);
+        }
         ashell_wait_owned_streams(registration);
         ashell_unregister_owned_streams(&registration);
         if (ashell_register_owned_streams(input, output, error, &registration)) return 2;
@@ -80,20 +119,21 @@ int main(int argc, char **argv) {
         pid_t next = ios_fork();
         if (next < 0) return 2;
         ios_system(dashWait ? "dash -c owned-next" : "owned-next");
+        bool synchronous = !joinWait || atomic_load(&nextFinished);
         ios_waitpid(next);
         ashell_wait_owned_streams(registration);
         ashell_unregister_owned_streams(&registration);
         rewind(output);
         char actual[32] = {0};
         size_t length = fread(actual, 1, sizeof(actual) - 1, output);
-        BOOL passed = length == 5 && !strcmp(actual, "NEXT\n");
+        BOOL passed = synchronous && length == 5 && !strcmp(actual, "NEXT\n");
         ios_setStreams(stdin, stdout, stderr);
         if (fclose(input) || fclose(output) || fclose(error)) return 1;
         close(readyPipe[0]);
         close(readyPipe[1]);
         alarm(0);
         dprintf(STDERR_FILENO, "%s cancelled; next command exact output: %s\n",
-                dashWait ? "nested Dash launch" : "redirected child", passed ? "PASS" : "FAIL");
+                joinWait ? "synchronous caller" : (dashWait ? "nested Dash launch" : "redirected child"), passed ? "PASS" : "FAIL");
         return passed ? 0 : 1;
     }
 }
