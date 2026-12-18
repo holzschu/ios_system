@@ -30,7 +30,7 @@ int shell_dispatch_worker_fixture(int argc, char **argv) {
     int error = ios_stage_registered_worker_exec("sh", args, env, streams, directory);
     close(directory);
     if (error) fprintf(thread_stderr, "stage stock sh: %s\n", strerror(error));
-    return error ? 26 : 0;
+    return error == EBUSY ? 27 : (error ? 26 : 0);
 }
 
 static int checkCommand(const char *label, const char *path, char *const argv[],
@@ -234,12 +234,12 @@ int main(int argc, char **argv) {
         replaceCommand(@"shell-dispatch-worker", @"shell_dispatch_worker_fixture", false);
         int originalDirectory = open(".", O_RDONLY | O_DIRECTORY);
         if (originalDirectory < 0) return 2;
-        // Force one refusal, then leave exactly enough room for both shells.
+        // Exhaust the outer and inner shell in turn, then leave exactly enough room for both shells.
         // A single leaked reservation would prevent the next nested call.
         extern int numDashCommands;
         int capacity = numDashCommands;
-        for (int attempt = 0; attempt <= 8; attempt++) {
-            numDashCommands = attempt ? 2 : 0;
+        for (int attempt = 0; attempt <= 9; attempt++) {
+            numDashCommands = attempt < 2 ? attempt : 2;
             FILE *workerOutput = tmpfile();
             if (!workerOutput) return 2;
             ios_setStreams(stdin, workerOutput, stderr);
@@ -252,9 +252,9 @@ int main(int argc, char **argv) {
             int status = 0;
             int code = !admission && ios_full_waitpid(workerPid, &status, 0) == workerPid && WIFEXITED(status)
                 ? WEXITSTATUS(status) : -1;
-            bool passed = attempt
+            bool passed = attempt >= 2
                 ? code == 23 && streamContainsExactly(workerOutput, "nested<stock-probe|two words; $HOME | *>\n")
-                : code == 26 && streamContainsExactly(workerOutput, "");
+                : code == (attempt ? ENOENT : 27) && streamContainsExactly(workerOutput, "");
             fprintf(stderr, "registered stock sh spawn: %s (admission %d, waited %d)\n",
                     passed ? "PASS" : "FAIL", admission, code);
             ios_setStreams(stdin, stdout, stderr);
