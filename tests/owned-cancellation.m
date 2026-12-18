@@ -22,6 +22,8 @@ static void *launchShell(void *context) {
 }
 
 int owned_child_main(int argc, char **argv) {
+    void (*watch)(void) = dlsym(RTLD_DEFAULT, "watch_command_thread");
+    if (joinWait && watch) watch();
     if (write(readyPipe[1], "READY", 5) != 5) return 1;
     if (joinWait) {
         dispatch_semaphore_wait(finishChild, DISPATCH_TIME_FOREVER);
@@ -114,6 +116,11 @@ int main(int argc, char **argv) {
         }
         ashell_wait_owned_streams(registration);
         ashell_unregister_owned_streams(&registration);
+        int (*releases)(void) = dlsym(RTLD_DEFAULT, "command_thread_releases");
+        if (joinWait && releases) {
+            dprintf(STDERR_FILENO, "auxiliary thread releases: %d\n", releases());
+            if (releases() != 1) return 1;
+        }
         if (ashell_register_owned_streams(input, output, error, &registration)) return 2;
         joinMainThread = true;
         pid_t next = ios_fork();

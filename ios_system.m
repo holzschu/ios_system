@@ -115,7 +115,8 @@ typedef struct _sessionParameters {
     char localMiniRoot[MAXPATHLEN];
     pthread_t current_command_root_thread; // thread ID of first command
     _Atomic int foregroundPid; // The foreground command published by Dash.
-    pthread_t lastThreadId; // thread ID of last command.
+    _Atomic(pthread_t) lastThreadId; // thread ID of last command.
+    bool lastThreadClaimed; // protected by auxiliaryMutex
     _Atomic(pthread_t) mainThreadId; // thread ID of parent command, if any (e.g. vim, which starts "sh -c cd dir && flake8 file")
     FILE* stdin;
     FILE* stdout;
@@ -141,6 +142,7 @@ static void initSessionParameters(sessionParameters* sp) {
     sp->current_command_root_thread = 0;
     atomic_init(&sp->foregroundPid, 0);
     sp->lastThreadId = 0;
+    sp->lastThreadClaimed = false;
     sp->mainThreadId = 0;
     NSString* currentDirectory = [NSFileManager.defaultManager currentDirectoryPath];
     strcpy(sp->currentDir, [currentDirectory UTF8String]);
@@ -401,8 +403,9 @@ void ios_setWindowSize(int width, int height, const void* sessionId) {
     if (resizedSession->current_command_root_thread != NULL) {
         pthread_kill(resizedSession->current_command_root_thread, SIGWINCH);
     }
-    if (resizedSession->lastThreadId != NULL) {
-        pthread_kill(resizedSession->lastThreadId, SIGWINCH);
+    pthread_t lastThread = resizedSession->lastThreadId;
+    if (lastThread != NULL) {
+        pthread_kill(lastThread, SIGWINCH);
     }
     pthread_t mainThread = resizedSession->mainThreadId; // one load: cleanup_function can clear it in between
     if (mainThread != NULL) {
@@ -828,7 +831,11 @@ static void failOwnedCommand(functionParameters *parameters, int error) {
     pthread_setcancelstate(cancellation, NULL);
 }
 
-static int createOwnedCommand(volatile pthread_t *thread, functionParameters *parameters) {
+// An auxiliary can finish before pthread_create returns. Serialize publication
+// with its cleanup and the synchronous caller's claim, never with the join.
+static pthread_mutex_t auxiliaryMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static int createOwnedCommand(volatile pthread_t *thread, functionParameters *parameters, bool auxiliary) {
     prepareOwnedCommand(parameters);
     // Experimental: increase the thread stack size for wasm3
     pthread_attr_t thread_attr;
@@ -837,7 +844,19 @@ static int createOwnedCommand(volatile pthread_t *thread, functionParameters *pa
     if (strcmp(parameters->argv[0], "wasm3") == 0) {
         pthread_attr_setstacksize(&thread_attr , 1024 * 1024);
     }
+    if (auxiliary) pthread_mutex_lock(&auxiliaryMutex);
     int error = pthread_create((pthread_t *)thread, &thread_attr, run_function, parameters);
+    if (auxiliary) {
+        if (!error) {
+            if (!currentSession->lastThreadId) {
+                currentSession->lastThreadId = *thread;
+                currentSession->lastThreadClaimed = false;
+            } else {
+                pthread_detach(*thread);
+            }
+        }
+        pthread_mutex_unlock(&auxiliaryMutex);
+    }
     if (error) failOwnedCommand(parameters, error);
     return error;
 }
@@ -1179,17 +1198,19 @@ static void cleanup_function(void* parameters) {
     // if (strcmp(currentSession->commandName, commandName) == 0) {
     //     currentSession->commandName[0] = 0;
     // }
-    bool isLastThread = p->commandStarted && (currentSession->lastThreadId == current_thread);
     for (int i = 0; i < p->argc; i++) free(p->argv_ref[i]);
     if (p->argv_ref != p->argv) free(p->argv_ref);
     free(p->argv);
     if (!ownsDash) finishCommandImage(p, current_thread);
     // Keep parameters alive while the cancellation list still references them.
-    if (isLastThread) {
-        ios_log("Terminating lastthread of currentSession %p lastThreadId %p pid: %d\n", current_thread, currentSession->lastThreadId, ios_currentPid());
-        currentSession->lastThreadId = 0;
-    } else {
-        ios_log("Current thread %p lastthread %p pid: %d\n", pthread_self(), currentSession->lastThreadId, ios_currentPid());
+    if (p->commandStarted && !p->storeMainThread && !p->asyncSpawn) {
+        pthread_mutex_lock(&auxiliaryMutex);
+        if (currentSession->lastThreadId == current_thread) {
+            // If no synchronous caller took ownership, no join will follow.
+            if (!currentSession->lastThreadClaimed) pthread_detach(current_thread);
+            currentSession->lastThreadId = NULL;
+        }
+        pthread_mutex_unlock(&auxiliaryMutex);
     }
     if (p->restorePaneInput) ios_stopInteractive();
     if (p->commandStarted && backgroundCommand) {
@@ -4826,7 +4847,7 @@ int ios_start_registered_worker_root(const char *image, char *const argv[]) {
     strlcpy(currentSession->commandName[0], image, NAME_MAX);
     currentSession->numCommand = 1;
     volatile pthread_t thread = NULL;
-    error = createOwnedCommand(&thread, params);
+    error = createOwnedCommand(&thread, params, false);
     if (!error) pthread_detach(thread);
     return error;
 
@@ -4866,10 +4887,12 @@ static void joinCommand(pthread_t thread, int cancellation, char *shellName, cha
     pthread_cleanup_push(abandonCommandJoin, &join);
     if (cancellation != -1) pthread_setcancelstate(cancellation, NULL);
     pthread_join(thread, NULL);
-    join.thread = currentSession->lastThreadId;
+    pthread_mutex_lock(&auxiliaryMutex);
+    join.thread = currentSession->lastThreadClaimed ? NULL : currentSession->lastThreadId;
+    if (join.thread) currentSession->lastThreadClaimed = true;
+    pthread_mutex_unlock(&auxiliaryMutex);
     if (join.thread) pthread_join(join.thread, NULL);
     pthread_cleanup_pop(0);
-    currentSession->lastThreadId = 0;
     clearRootThread(currentSession);
 }
 
@@ -6078,7 +6101,7 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                         entered = true;
                         currentSession->isMainThread = false;
                         params->storeMainThread = true;
-                        if (createOwnedCommand(&_tid, params) != 0) return;
+                        if (createOwnedCommand(&_tid, params, false) != 0) return;
                         // ios_storeThreadId(_tid);
                         if (!shouldJoin) pthread_detach(_tid); // a thread must be either joined or detached
                     }];
@@ -6099,7 +6122,7 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                     currentSession->isMainThread = false;
                     params->storeMainThread = true;
                     volatile pthread_t _tid = NULL;
-                    if (createOwnedCommand(&_tid, params) == 0) {
+                    if (createOwnedCommand(&_tid, params, false) == 0) {
                         // ios_storeThreadId(_tid);
                         // Wait for this process to finish:
                         if (shouldJoin) {
@@ -6115,12 +6138,8 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                 ios_log("Starting command %{public}.*s%s, global_errno= %d\n", COMMAND_LOG_ARGS(command), currentSession->global_errno);
                 // Don't send signal if not in main thread. Also, don't join threads.
                 volatile pthread_t _tid_local = NULL;
-                if (createOwnedCommand(&_tid_local, params) == 0) {
-                    // The last command on the command line (with multiple pipes) will be created first
-                    // fprintf(stderr, "Started thread = %x\n", _tid_local);
-                    if (currentSession->lastThreadId == 0 && !asyncSpawn) currentSession->lastThreadId = _tid_local; // will be joined later
-                    else pthread_detach(_tid_local); // a thread must be either joined or detached.
-                }
+                if (createOwnedCommand(&_tid_local, params, !asyncSpawn) == 0 && asyncSpawn)
+                    pthread_detach(_tid_local);
             }
         } else {
             fprintf(params->stderr, "%s: command not found\n", argv[0]);

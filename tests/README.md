@@ -131,6 +131,14 @@ With the Dash frameworks on the probe’s run path, append `dash` to the probe i
 
 Append `join` instead to cancel a synchronous caller while its Dash child is still running. The caller must exit before the child is released. After the child finishes, the next command in the same session must finish before `ios_system` returns.
 
+For a check that the auxiliary thread is released exactly once, run this from the same directory as the cancellation build. The simulator interposer observes successful OS joins and detaches of the child. Expect `auxiliary thread releases: 1` before the next dispatch.
+
+```sh
+out="$PWD/.build/owned-cancellation-check"
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Wall -Wextra -Werror -dynamiclib tests/owned-cancellation-hook.c -o "$out/observe.dylib"
+SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/owned-cancellation" "$out/run" join
+```
+
 Build `refused-coordination.m` the same way, with the Dash frameworks on the run path. Run it without arguments. The probe makes Foundation refuse a coordinated write before Dash starts. Expect `refused=1 status=126 SIGWINCH=preserved next=23`. The parent must still replace itself via `ios_stage_command_exec` and report `stage=0 replaced=1 status=17`. The next Dash invocation uses the only interpreter slot and exits 23.
 
 # Foreground command input
