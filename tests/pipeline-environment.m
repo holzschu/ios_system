@@ -14,8 +14,11 @@ static pid_t readerPid, writerPid;
 int environment_reader(int argc, char **argv) {
     (void)argc;
     (void)argv;
+    // A reader may hold the shared stream lock until its producer starts.
+    flockfile(thread_stdin);
     dispatch_semaphore_signal(ready);
     dispatch_semaphore_wait(inspect, DISPATCH_TIME_FOREVER);
+    funlockfile(thread_stdin);
     readerPid = command_pid ? command_pid() : ios_currentPid();
     char **env = command_environment ? command_environment() : environmentVariables(ios_currentPid());
     for (; env && *env; env++)
@@ -29,7 +32,6 @@ int environment_writer(int argc, char **argv) {
     (void)argc;
     (void)argv;
     writerPid = command_pid ? command_pid() : ios_currentPid();
-    dispatch_semaphore_signal(inspect);
     dispatch_semaphore_wait(checked, DISPATCH_TIME_FOREVER);
     return 0;
 }
@@ -56,6 +58,7 @@ int main(void) {
         pid_t second = ios_fork();
         if (second < 0 || ios_setenv("PIPELINE_MARKER", "writer", 1) ||
             ios_execv_async(writer[0], writer)) return 3;
+        dispatch_semaphore_signal(inspect);
         ios_waitpid(second);
         dispatch_semaphore_signal(finish);
         ios_waitpid(first);

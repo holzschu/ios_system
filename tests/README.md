@@ -127,6 +127,36 @@ xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/owned-cancellation-check/owned
 
 Against the caller-owned-stream baseline without cancellation, the same executable exits 124 after five seconds. With cancellation it exits 0 and prints `redirected child cancelled; next command exact output: PASS`. This test does not qualify physical-device behavior or cancellation of native code without cancellation points.
 
+With the Dash frameworks on the probe’s run path, append `dash` to the probe invocation to cancel a nested shell while the only interpreter is busy. The next `ios_fork` and Dash command must complete and print exactly `NEXT` followed by a newline. Without launch protection the parent can deadlock on the PID lock during cancellation.
+
+Append `join` instead to cancel a synchronous caller while its Dash child is still running. The caller must exit before the child is released. After the child finishes, the next command in the same session must finish before `ios_system` returns.
+
+For a check that the auxiliary thread is released exactly once, run this from the same directory as the cancellation build. The simulator interposer observes successful OS joins and detaches of the child. Expect `auxiliary thread releases: 1` before the next dispatch.
+
+```sh
+out="$PWD/.build/owned-cancellation-check"
+xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Wall -Wextra -Werror -dynamiclib tests/owned-cancellation-hook.c -o "$out/observe.dylib"
+SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/owned-cancellation" "$out/run" join
+```
+
+Run `owned-streams.m` with the same interposer and `async` to pause the dispatcher at its output flush. Even after the child PID completes, the owner must still wait for the dispatcher. Expect `streams idle during dispatch flush=0` and both stream checks to pass.
+
+```sh
+SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/owned-streams" async
+```
+
+Build `auxiliary-wait.m` like `owned-cancellation.m` and run it without arguments or an interposer. It pauses the auxiliary inside Foundation during cwd restoration. A synchronous caller must wait until the auxiliary has restored the original PID. Expect `returned early=0 pid before=0 after=0`.
+
+Run the same probe with `resize` and the interposer built above to let the auxiliary finish while the caller is delivering `SIGWINCH`. Expect `auxiliary alive during resize=1`. The `cancel` case cancels the caller during the auxiliary join and checks that the target stays alive through signal delivery and is released once. Expect `cancel during resize=1 releases=1`. The `completion` case pauses the auxiliary at detach. A nonblocking wait must return zero before the caller waits and closes the session.
+
+```sh
+SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/auxiliary-wait" resize
+SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/auxiliary-wait" cancel
+SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/auxiliary-wait" completion
+```
+
+Build `refused-coordination.m` the same way, with the Dash frameworks on the run path. Run it without arguments. The probe makes Foundation refuse a coordinated write before Dash starts. The caller waits while the diagnostic stream is blocked. Expect `waitpid during refusal diagnostic=0` and `refused=1 status=126 SIGWINCH=preserved next=23`. The parent must still replace itself via `ios_stage_command_exec` and report `stage=0 replaced=1 status=17`. The next Dash invocation uses the only interpreter slot and exits 23.
+
 # Foreground command input
 
 `input-lease.m` lends a pipe to a native command while keeping a separate command-tree registration. It sends `INPUT\n` and EOF, waits through cleanup, closes the input itself and checks that a subsequent command produces the exact combined `INPUT\nNEXT\n`. The same executable resolves `ashell_register_command_input` with `dlsym` and runs against the cancellation prerequisite without that API.
@@ -316,6 +346,21 @@ expected='      14
 xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" 'wc -c' "$expected"
 ```
 
+Use `--wait` to check the status returned by `ios_full_waitpid` after a logical fork. A direct thread exit in `tr` used to leave status 130 even when the translated bytes were correct.
+
+```sh
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" --wait 'tr o X' $'Xne twX\nthree\n'
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" --wait 'tr -d o' $'ne tw\nthree\n'
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" --wait 'tr' '' 1
+```
+
+For `expr`, also copy `ssh_agent.framework` and its matching `openssl.framework` to the probe's `Frameworks` directory. Check both numeric and string output. Autoconf uses the string case to detect the object file suffix.
+
+```sh
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" 'expr 4 + 3' $'7\n'
+xcrun simctl spawn "$SIMULATOR_UDID" "$CHECK/command-streams" "expr conftest.o : '.*\.\(.*\)'" $'o\n'
+```
+
 Also run `wc -l` expecting `       2\n`, `wc -w` expecting `       3\n`, `wc -m` expecting `      14\n`, and `wc` expecting `       2       3      14\n`. Run `grep three`, `egrep three` and `fgrep three` expecting `three\n`; `cksum` expects `112545809 14\n`, and `sum` expects `63079 1\n`. Those checksum literals were independently obtained from the macOS stock commands, not calculated by the implementation under test.
 
 For the `gzip` output-open error, create a disposable input whose basename has 253 ASCII characters. Its `.gz` output exceeds the filesystem's 255-byte basename limit. Pass `"gzip /absolute/path/to/input"`, an empty expected output argument, and expected status `1` as the optional third argument. The command must fail while retaining all three caller streams and leaving the input intact. Remove the disposable input afterwards. Before the fixes, `wc`, `grep`, `cksum`/`sum` and the `gzip` error case leave only two caller descriptors open; after the fixes all cases exit 0 and print `PASS`. The worker-level pipeline regression in `worker-pipeline.sh` independently checks completion and data transfer for gzip/wc workers.
@@ -503,3 +548,13 @@ Run the pane-relay probe above. Its broker closes the connection and waits until
 # Command replacement across images
 
 With a booted Simulator selected in `SIMULATOR_UDID`, run `bash tests/exec-images.sh "$PWD/.build/ios_system/ios_system.xcframework/ios-arm64_x86_64-simulator"` after `swift run --package-path xcfs build ios_system`. The two fixture frameworks exercise replacement from a framework into MAIN and into a second framework named by a relative catalog entry. The first image's SIGUSR1 handler must survive while another command still uses it and disappear after the last command leaves. A sibling that claims the current PID between staging and dispatch must prevent the replacement from entering. Once the handoff commits, the running command retains its own PID through `ios_commandPid()` even if a sibling takes the global current PID.
+
+# POSIX shell dispatch
+
+Include an empty `bin/sh` file in the test bundle to match the executable placeholder that Autoconf finds on PATH. The registered shell test first disables all Dash copies and expects a refusal. It then runs eight nested shells with only two copies available.
+
+`shell-dispatch.m` uses `ios_execv`, `ios_system`, and `ios_full_waitpid` to check exit 23 and exact stdout for shell scripts, `-ec` with positional arguments, and the worker command line emitted for Samurai's `{"/bin/sh", "-c", command, NULL}`. It checks literal argument bytes, a redirected file in the inherited cwd, and the different lookup rules for bare `sh` and canonical `/bin/sh`. The shell exec checks compare its synchronous return to the exit status reported by wait. With the optional worker selectors enabled, `ios_execv` keeps the supplied `argv[0]` as `$0` and reads and writes exact bytes through stdin and stderr staged with `ios_dup2`.
+
+Compile like `child-wait-status.m` with both `-I .` and `-I ios_system`. Run with the absolute path to a fresh writable fixture directory. The app or test bundle must register `dash` and embed the Dash framework and its interpreter copies, as a-Shell does. The fixture writes `shell script`, `recipe output`, `path-shadow/sh`, and test profiles under `isolated-home` in that directory. It verifies that a script found in PATH skips the test login profile even when the original exec name begins with a hyphen. When using desktop Dash as the external interpreter in a host harness, deny reads of the desktop's system profile with `sandbox-exec -p '(version 1) (allow default) (deny file-read* (literal "/etc/profile") (literal "/private/etc/profile"))'`. A pass exits 0 and prints a PASS line for each invocation. The Samurai row checks command parsing at the worker's `ios_system` entry. The full Samurai build also needs the app's POSIX worker broker and spawn file actions.
+
+For the full Make and Autoconf acceptance, run the archived a-Shell `tests/make-configure` fixture at `784330e6`, following that fixture's README. Its inputs require GNU Autoconf on the host. The app supplies Make, Dash and the configured text commands.

@@ -1863,6 +1863,8 @@ is_zero_or_null(struct val *vp)
 	return (*vp->u.s == 0 || (to_integer(vp) && vp->u.i == 0));
 }
 
+extern FILE *ios_stdout(void);
+
 int
 expr_main(int argc, char *argv[])
 {
@@ -1902,9 +1904,9 @@ expr_main(int argc, char *argv[])
 #else
 	if (result->type == integer)
 #endif
-		printf("%jd\n", result->u.i);
+		fprintf(ios_stdout(), "%jd\n", result->u.i);
 	else
-		printf("%s\n", result->u.s);
+		fprintf(ios_stdout(), "%s\n", result->u.s);
 
 	return (is_zero_or_null(result));
 }

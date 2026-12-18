@@ -148,6 +148,7 @@ extern int ios_storeInteractive(void);
 // Communication between dash and ios_system:
 extern const char* ios_expandtilde(const char *login);
 extern void ios_activateChildStreams(FILE** old_stdin, FILE** old_stdout,  FILE ** old_stderr);
+extern void ios_exchangeChildStreams(FILE *streams[3]);
 extern const char* ios_getBookmarkedVersion(const char* p);
 
 #ifdef __cplusplus
