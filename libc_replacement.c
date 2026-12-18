@@ -370,11 +370,21 @@ void ios_storeWorkerThread(pid_t pid, pthread_t thread) {
     if (!thread) notify_thread_completion();
 }
 
+// A command that ends hands the current pid back to its parent only if it still is the current
+// one. Another thread may have forked a new pid in the meantime (several threads starting commands
+// at once); an unconditional write would point current_pid at the wrong slot, and ios_storeThreadId
+// would then leave the new command's slot at -1 forever, so that ios_waitpid never returns.
+static inline void ios_restoreParentPid(pid_t pid) {
+    __sync_bool_compare_and_swap(&current_pid, pid, previousPid[pid]);
+}
+
 void ios_storeThreadIdForPid(pid_t pid, pthread_t thread) {
     // To avoid issues when a command starts a command without forking,
     // we only store thread IDs for the first thread of the "process".
     // fprintf(stderr, "Unlocking pid %d, storing thread %x current value: %x\n", pid, thread,  thread_ids[pid]);
     if (thread_ids[pid] == -1) {
+        // A rejected launch has no command thread to restore its parent PID.
+        if (!thread && pid > 0 && pid < IOS_FIRST_WORKER_PID) ios_restoreParentPid(pid);
         thread_ids[pid] = thread;
         if (pid > 0 && pid < IOS_FIRST_WORKER_PID) atomic_store(&ordinaryReservationOwner, NULL);
         if (!thread) notify_thread_completion();
@@ -650,14 +660,6 @@ char** environmentVariables(pid_t pid) {
 }
 
 extern int chdir_nolock(const char* path); // defined in ios_system.m
-// A command that ends hands the current pid back to its parent only if it still is the current
-// one. Another thread may have forked a new pid in the meantime (several threads starting commands
-// at once); an unconditional write would point current_pid at the wrong slot, and ios_storeThreadId
-// would then leave the new command's slot at -1 forever, so that ios_waitpid never returns.
-static inline void ios_restoreParentPid(pid_t pid) {
-    __sync_bool_compare_and_swap(&current_pid, pid, previousPid[pid]);
-}
-
 void ios_releaseThread(pthread_t thread) {
     if (thread == NULL) {
         return;

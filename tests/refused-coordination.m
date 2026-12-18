@@ -2,13 +2,21 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import "ios_system.h"
+#import "ios_spawn.h"
+#include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
 
 static dispatch_semaphore_t launched;
 static int refused;
 static bool preserved;
-static int result;
+static int result, staged = -1;
+static bool replaced;
+
+int replacement_main(int argc, char **argv) {
+    replaced = true;
+    return 17;
+}
 
 static void resize(int number) {}
 
@@ -31,6 +39,12 @@ int parent_main(int argc, char **argv) {
     method_setImplementation(method, original);
     struct sigaction action;
     preserved = sigaction(SIGWINCH, NULL, &action) == 0 && action.sa_handler == resize;
+    int directory = open(".", O_RDONLY | O_DIRECTORY);
+    char *args[] = {"refusal-replacement", NULL};
+    char *env[] = {"PATH=/bin", NULL};
+    int streams[] = {fileno(thread_stdin), fileno(thread_stdout), fileno(thread_stderr)};
+    staged = ios_stage_command_exec(args[0], args, env, streams, directory);
+    close(directory);
     return 0;
 }
 
@@ -45,11 +59,14 @@ int main(void) {
         numDashCommands = 1;
         launched = dispatch_semaphore_create(0);
         replaceCommand(@"refusal-parent", @"parent_main", false);
+        replaceCommand(@"refusal-replacement", @"replacement_main", false);
         joinMainThread = false;
         pid_t parent = ios_fork();
         ios_system("refusal-parent");
         dispatch_semaphore_signal(launched);
-        ios_waitpid(parent);
+        int status = -1;
+        if (ios_full_waitpid(parent, &status, 0) != parent) return 2;
+        int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
         joinMainThread = true;
         pid_t next = ios_fork();
         int reused = ios_system("dash -c 'exit 23'");
@@ -57,6 +74,7 @@ int main(void) {
         alarm(0);
         fprintf(stderr, "refused=%d status=%d SIGWINCH=%s next=%d\n",
                 refused, result, preserved ? "preserved" : "lost", reused);
-        return !(refused == 1 && result == 126 && preserved && reused == 23);
+        fprintf(stderr, "stage=%d replaced=%d status=%d\n", staged, replaced, code);
+        return !(staged == 0 && replaced && code == 17 && refused == 1 && result == 126 && preserved && reused == 23);
     }
 }

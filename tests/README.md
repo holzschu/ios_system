@@ -131,7 +131,7 @@ With the Dash frameworks on the probe’s run path, append `dash` to the probe i
 
 Append `join` instead to cancel a synchronous caller while its Dash child is still running. The caller must exit before the child is released. After the child finishes, the next command in the same session must finish before `ios_system` returns.
 
-Build `refused-coordination.m` the same way, with the Dash frameworks on the run path. Run it without arguments. The probe makes Foundation refuse a coordinated write before Dash starts. Expect `refused=1 status=126 SIGWINCH=preserved next=23`. The last status comes from a second command using the only interpreter slot.
+Build `refused-coordination.m` the same way, with the Dash frameworks on the run path. Run it without arguments. The probe makes Foundation refuse a coordinated write before Dash starts. Expect `refused=1 status=126 SIGWINCH=preserved next=23`. The parent must still replace itself via `ios_stage_command_exec` and report `stage=0 replaced=1 status=17`. The next Dash invocation uses the only interpreter slot and exits 23.
 
 # Foreground command input
 

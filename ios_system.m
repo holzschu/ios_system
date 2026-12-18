@@ -1032,7 +1032,8 @@ static void cleanup_function(void* parameters) {
         }
         currentSession->activePager = FALSE;
     }
-    runningCommand = NULL;
+    // A refused child is cleaned up on its parent's still-active command thread.
+    if (runningCommand == p) runningCommand = NULL;
     int replacementSlot = -1;
     if (p->replacement) {
         thread_stdin = p->stdin;
