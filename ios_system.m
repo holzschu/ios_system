@@ -4767,10 +4767,16 @@ int ios_stage_command_exec(const char *image, char *const argv[], char *const en
 extern void ios_adoptExecEnvironment(pid_t pid, char **variables, int count);
 static int runWorkerExec(functionParameters *root) {
     workerExec *next = root->replacement;
-    // A pipeline sibling can claim the current PID after staging. Check it
-    // under the same lock as the directory and environment handoff.
+    // A succeeding launcher can hold pid_mtx while waiting for this
+    // interpreter. Never wait behind it with a Dash slot reserved. Check
+    // ownership again under the lock before changing cwd or environment.
+    if (ios_currentPid() != root->pid) return 126;
     ios_cleanupWait();
-    pthread_mutex_lock(&pid_mtx);
+    if (root->dashInterpreter || next->dashSlot >= 0) {
+        if (pthread_mutex_trylock(&pid_mtx) != 0) return 126;
+    } else {
+        pthread_mutex_lock(&pid_mtx);
+    }
     if (ios_currentPid() != root->pid || changeDirectoryByDescriptor(next->directory)) {
         pthread_mutex_unlock(&pid_mtx);
         return 126;

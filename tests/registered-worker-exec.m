@@ -110,10 +110,11 @@ int main(int argc, char **argv) {
         const char *mode = argc > 1 ? argv[1] : "";
         ordinary = argc == 2;
         shared = !strcmp(mode, "shared");
-        sibling = !strcmp(mode, "sibling");
+        bool queued = !strcmp(mode, "dash-staged");
+        sibling = queued || !strcmp(mode, "sibling");
         overlap = !strcmp(mode, "overlap");
         bool handoff = !strcmp(mode, "dash-handoff");
-        bool dash = handoff || !strcmp(mode, "dash");
+        bool dash = queued || handoff || !strcmp(mode, "dash");
         if (dash) {
             // exec hands the only interpreter to its successor after returning.
             extern int numDashCommands;
@@ -164,15 +165,27 @@ int main(int argc, char **argv) {
         if (sibling || overlap) {
             // Claim the current PID just before dispatch or while the replacement is live.
             dispatch_semaphore_wait(staged, DISPATCH_TIME_FOREVER);
-            holder = launchHold(false);
-            if (holder < 0) return 90;
-            dispatch_semaphore_signal(resumeSource);
+            if (queued) {
+                // Supersede the staged exec before releasing its parser.
+                // The next launch holds the PID lock and needs the same slot.
+                holder = ios_fork();
+                dispatch_semaphore_signal(resumeSource);
+                char *next[] = {"dash", "hold", NULL};
+                if (holder < 0 || ios_execv_async(next[0], next)) return 103;
+                if (dispatch_semaphore_wait(holding, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)))
+                    return 104;
+            } else {
+                holder = launchHold(false);
+                if (holder < 0) return 90;
+                dispatch_semaphore_signal(resumeSource);
+            }
         }
         if (sibling) {
             if (ios_full_waitpid(root, &status, 0) != root || !WIFEXITED(status) ||
                 WEXITSTATUS(status) != 126 || calls || !access("witness", F_OK)) return 91;
             dispatch_semaphore_signal(finish);
             ios_waitpid(holder);
+            if (ios_currentPid() != original) return 105;
             unlinkat(directory, "witness", 0);
             close(directory);
             rmdir(dir.fileSystemRepresentation);
