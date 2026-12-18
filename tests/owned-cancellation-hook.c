@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdio.h>
 
 static _Atomic(pthread_t) watched;
 static atomic_int releases;
@@ -68,10 +69,30 @@ static int observeJoin(pthread_t thread, void **value) {
     return result;
 }
 
+// Only pause the dispatcher's first flush of its caller-owned output.
+static _Thread_local FILE *output;
+static _Thread_local dispatch_semaphore_t flushing, resumeFlush;
+
+void watch_flush(FILE *stream, dispatch_semaphore_t ready, dispatch_semaphore_t resume) {
+    output = stream;
+    flushing = ready;
+    resumeFlush = resume;
+}
+
+static int observeFlush(FILE *stream) {
+    if (output && stream == output) {
+        output = NULL;
+        dispatch_semaphore_signal(flushing);
+        dispatch_semaphore_wait(resumeFlush, DISPATCH_TIME_FOREVER);
+    }
+    return fflush(stream);
+}
+
 __attribute__((used, section("__DATA,__interpose"))) static struct {
     const void *replacement;
     const void *original;
 } hooks[] = {
+    {(const void *)observeFlush, (const void *)fflush},
     {(const void *)observeKill, (const void *)pthread_kill},
     {(const void *)observeDetach, (const void *)pthread_detach},
     {(const void *)observeJoin, (const void *)pthread_join},

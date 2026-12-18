@@ -139,6 +139,12 @@ xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -Wall -W
 SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/owned-cancellation" "$out/run" join
 ```
 
+Run `owned-streams.m` with the same interposer and `async` to pause the dispatcher at its output flush. Even after the child PID completes, the owner must still wait for the dispatcher. Expect `streams idle during dispatch flush=0` and both stream checks to pass.
+
+```sh
+SIMCTL_CHILD_DYLD_INSERT_LIBRARIES="$out/observe.dylib" xcrun simctl spawn "$SIMULATOR_UDID" "$out/owned-streams" async
+```
+
 Build `auxiliary-wait.m` like `owned-cancellation.m` and run it without arguments or an interposer. It pauses the auxiliary inside Foundation during cwd restoration. A synchronous caller must wait until the auxiliary has restored the original PID. Expect `returned early=0 pid before=0 after=0`.
 
 Run the same probe with `resize` and the interposer built above to let the auxiliary finish while the caller is delivering `SIGWINCH`. Expect `auxiliary alive during resize=1`. The `cancel` case cancels the caller during the auxiliary join and checks that the target stays alive through signal delivery and is released once. Expect `cancel during resize=1 releases=1`. The `completion` case pauses the auxiliary at detach. A nonblocking wait must return zero before the caller waits and closes the session.

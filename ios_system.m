@@ -4910,7 +4910,47 @@ static void joinCommand(pthread_t thread, int cancellation, char *shellName, cha
     clearRootThread(currentSession);
 }
 
+// The command may finish before the dispatching thread flushes its own
+// streams. Keep those registrations busy through the return or cancellation.
+static void finishDispatchStreams(void *context) {
+    ownedStreams **owners = context;
+    pthread_mutex_lock(&ownedStreamsMutex);
+    for (int i = 0; i < 3; i++)
+        if (owners[i] && --owners[i]->active == 0)
+            pthread_cond_broadcast(&owners[i]->idle);
+    pthread_mutex_unlock(&ownedStreamsMutex);
+}
+
+static int dispatchWithStreams(const char *inputCmd, char *const shellArgv[]);
+
 static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
+    FILE *streams[] = {
+        thread_stdin ?: (currentSession ? currentSession->stdin : NULL),
+        thread_stdout ?: (currentSession ? currentSession->stdout : NULL),
+        thread_stderr ?: (currentSession ? currentSession->stderr : NULL),
+    };
+    ownedStreams *owners[3] = {0};
+    pthread_mutex_lock(&ownedStreamsMutex);
+    for (ownedStreams *entry = registeredStreams; entry; entry = entry->next) {
+        for (int i = 0; i < 3; i++) {
+            if (owners[i]) continue;
+            if (streams[i] == entry->streams[0] || streams[i] == entry->streams[1] || streams[i] == entry->streams[2]) {
+                owners[i] = entry;
+                entry->active++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&ownedStreamsMutex);
+    if (!owners[0] && !owners[1] && !owners[2]) return dispatchWithStreams(inputCmd, shellArgv);
+
+    int result;
+    pthread_cleanup_push(finishDispatchStreams, owners);
+    result = dispatchWithStreams(inputCmd, shellArgv);
+    pthread_cleanup_pop(1);
+    return result;
+}
+
+static int dispatchWithStreams(const char *inputCmd, char *const shellArgv[]) {
     ios_log("command = %{public}.*s%s pid= %d\n", COMMAND_LOG_ARGS(inputCmd), ios_currentPid());
 
     int dashCancellation = -1;
