@@ -4881,7 +4881,13 @@ struct commandJoin {
 
 static void abandonCommandJoin(void *context) {
     struct commandJoin *join = context;
+    // The join may already have advanced to the published auxiliary. Keep
+    // detach outside signal delivery, just as on normal command completion.
+    pthread_mutex_lock(&auxiliaryMutex);
+    if (currentSession->lastThreadId == join->thread)
+        currentSession->lastThreadId = NULL;
     pthread_detach(join->thread);
+    pthread_mutex_unlock(&auxiliaryMutex);
     currentSession->isMainThread = true;
     free(join->shellName);
     free(join->originalCommand);

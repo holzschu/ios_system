@@ -13,6 +13,10 @@ int command_thread_releases(void) { return atomic_load(&releases); }
 // Pause at the OS signal boundary while the target finishes cleanup.
 static dispatch_semaphore_t resumeCleanup, detached;
 static atomic_int resizeResult;
+static dispatch_semaphore_t joining;
+static pthread_t joiner;
+
+void cancel_during_resize(dispatch_semaphore_t ready) { joining = ready; }
 
 void watch_resize(dispatch_semaphore_t resume) {
     resumeCleanup = resume;
@@ -25,6 +29,7 @@ int resize_result(void) { return atomic_load(&resizeResult); }
 static int observeKill(pthread_t thread, int sig) {
     int result = pthread_kill(thread, sig);
     if (sig == SIGWINCH && thread == atomic_load(&watched) && resumeCleanup) {
+        if (joining && pthread_cancel(joiner)) return -1;
         dispatch_semaphore_signal(resumeCleanup);
         long timeout = dispatch_semaphore_wait(detached, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC));
         atomic_store(&resizeResult, !result && timeout ? 1 : -1);
@@ -42,6 +47,10 @@ static int observeDetach(pthread_t thread) {
 }
 
 static int observeJoin(pthread_t thread, void **value) {
+    if (joining && thread == atomic_load(&watched)) {
+        joiner = pthread_self();
+        dispatch_semaphore_signal(joining);
+    }
     int result = pthread_join(thread, value);
     if (!result && thread == atomic_load(&watched)) atomic_fetch_add(&releases, 1);
     return result;

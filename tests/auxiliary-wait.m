@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 #import "ios_system.h"
 #include <dlfcn.h>
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -10,6 +11,8 @@ static dispatch_semaphore_t restoring, primaryDone, release, returned;
 static BOOL (*changeDirectory)(id, SEL, NSString *);
 static _Thread_local bool auxiliary;
 static pid_t child;
+static bool cancelJoin;
+static char tag[] = "auxiliary-wait";
 static void (*watchResize)(dispatch_semaphore_t);
 
 static BOOL pauseRestore(id manager, SEL selector, NSString *path) {
@@ -32,21 +35,29 @@ int wait_primary_main(int argc, char **argv) {
     ios_system("wait-child");
     dispatch_semaphore_wait(restoring, DISPATCH_TIME_FOREVER);
     dispatch_semaphore_signal(primaryDone);
-    if (watchResize) dispatch_semaphore_wait(returned, DISPATCH_TIME_FOREVER);
+    if (watchResize && !cancelJoin) dispatch_semaphore_wait(returned, DISPATCH_TIME_FOREVER);
     return 0;
+}
+
+static void *runPrimary(void *context) {
+    @autoreleasepool {
+        ios_switchSession(tag);
+        ios_system("wait-primary");
+    }
+    return NULL;
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         alarm(5);
         int (*resizeResult)(void) = NULL;
-        if (argc == 2 && !strcmp(argv[1], "resize")) {
+        cancelJoin = argc == 2 && !strcmp(argv[1], "cancel");
+        if (cancelJoin || (argc == 2 && !strcmp(argv[1], "resize"))) {
             watchResize = dlsym(RTLD_DEFAULT, "watch_resize");
             resizeResult = dlsym(RTLD_DEFAULT, "resize_result");
             if (!watchResize || !resizeResult) return 2;
         }
         initializeEnvironment();
-        static char tag[] = "auxiliary-wait";
         ios_switchSession(tag);
         ios_setStreams(stdin, stdout, stderr);
         replaceCommand(@"wait-primary", @"wait_primary_main", false);
@@ -58,6 +69,22 @@ int main(int argc, char **argv) {
         returned = dispatch_semaphore_create(0);
         Method method = class_getInstanceMethod(NSFileManager.class, @selector(changeCurrentDirectoryPath:));
         changeDirectory = (void *)method_setImplementation(method, (IMP)pauseRestore);
+        if (cancelJoin) {
+            void (*arm)(dispatch_semaphore_t) = dlsym(RTLD_DEFAULT, "cancel_during_resize");
+            int (*releases)(void) = dlsym(RTLD_DEFAULT, "command_thread_releases");
+            if (!arm || !releases) return 2;
+            dispatch_semaphore_t joining = dispatch_semaphore_create(0);
+            arm(joining);
+            pthread_t caller;
+            if (pthread_create(&caller, NULL, runPrimary, NULL)) return 3;
+            dispatch_semaphore_wait(joining, DISPATCH_TIME_FOREVER);
+            ios_setWindowSize(88, 30, tag);
+            void *result;
+            if (pthread_join(caller, &result) || result != PTHREAD_CANCELED) return 4;
+            ios_waitpid(child);
+            fprintf(stderr, "cancel during resize=%d releases=%d\n", resizeResult(), releases());
+            return resizeResult() != 1 || releases() != 1;
+        }
         dispatch_group_t observer = dispatch_group_create();
         __block bool early = false;
         dispatch_group_async(observer, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
