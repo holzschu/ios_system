@@ -4603,7 +4603,7 @@ typedef struct workerExec {
     char *image, **argv, **original, **env;
     FILE *streams[3];
     void *registration;
-    bool dispatched;
+    bool dispatched, reusesDashSlot;
 } workerExec;
 
 // A dispatched replacement transfers its image to the root. The caller
@@ -4672,8 +4672,9 @@ static int loadWorkerReplacement(const char *image, workerExec *next, int curren
     if (![library isEqualToString:installName] && ![library isEqualToString:relative]) return ENOTSUP;
     if ([name isEqualToString:@"dash"]) {
         // A Dash-to-Dash exec enters the replacement only after the current
-        // parser returns. The root keeps its reservation until cleanup.
+        // parser returns, then keeps using the same reservation.
         int slot = currentDashSlot;
+        next->reusesDashSlot = slot >= 0;
         if (slot < 0) {
             slot = reserveDashInterpreter(false);
             if (slot < 0) return EBUSY;
@@ -4781,6 +4782,8 @@ static int runWorkerExec(functionParameters *root) {
     ios_unlockPid();
     // The interpreter has returned. Restore its handlers before releasing
     // its framework, even when the new entry lives in MAIN or SELF.
+    int cancellation;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
     void *previous = root->dlHandle;
     pthread_mutex_lock(&commandSignalMutex);
     detachCommandImage(root, NULL);
@@ -4790,6 +4793,12 @@ static int runWorkerExec(functionParameters *root) {
     attachCommandImage(root);
     pthread_mutex_unlock(&commandSignalMutex);
     closeCommandImage(previous);
+    // The new image can launch Dash. Retire the old slot before entering it.
+    if (root->dashInterpreter && !next->reusesDashSlot) {
+        root->dashInterpreter = false;
+        releaseDashInterpreter(root->numInterpreter);
+    }
+    pthread_setcancelstate(cancellation, NULL);
     if (root->registeredRootImage) strlcpy(currentSession->commandName[0], next->image, NAME_MAX);
     thread_stdin = next->streams[0];
     thread_stdout = next->streams[1];

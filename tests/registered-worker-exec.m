@@ -14,7 +14,7 @@
 
 static int (*stage)(const char *, char *const [], char *const [], const int *, int);
 extern int ios_execv_async(const char *, char *const []);
-static bool ordinary, useImage, shared, sibling, overlap;
+static bool ordinary, useImage, shared, sibling, overlap, dashNative;
 static struct sigaction sourceAction;
 static bool contention, late;
 static void (*arm)(int, dispatch_semaphore_t, dispatch_semaphore_t);
@@ -71,6 +71,17 @@ int exec_target(int argc, char **argv) {
     for (int i = 0; i < argc; ++i) if (strcmp(argv[i], args[i])) return 43;
     if (!ios_getenv("REPLACEMENT") || strcmp(ios_getenv("REPLACEMENT"), "after") || ios_getenv("OLD_IMAGE")) return 44;
     if (access("witness", F_OK)) return 45;
+    if (dashNative) {
+        char *child[] = {"dash", "nested", NULL};
+        pid_t pid = ios_fork();
+        int launch = pid < 0 ? -1 : ios_execv_async(child[0], child);
+        int status = -1;
+        if (launch || ios_full_waitpid(pid, &status, 0) != pid ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 23) {
+            fprintf(stderr, "nested Dash: launch=%d wait status=%d\n", launch, status);
+            return 111;
+        }
+    }
     argv[0] = argv[1];
     fputs("replaced", thread_stdout);
     if (signal(SIGPIPE, handlePipe) == SIG_ERR) return 76;
@@ -85,7 +96,7 @@ int exec_source(int argc, char **argv) {
     if (useImage && (sigaction(SIGUSR1, NULL, &sourceAction) ||
                      sourceAction.sa_handler == SIG_IGN || sourceAction.sa_handler == SIG_DFL)) return 84;
     caller = pthread_self();
-    int streams[] = {STDIN_FILENO, output[1], disconnected[1]};
+    int streams[] = {STDIN_FILENO, output[1], dashNative ? STDERR_FILENO : disconnected[1]};
     if (ordinary && ios_stage_registered_worker_exec("exec-target", args, env, streams, directory) != ESRCH) return 81;
     if (stage("./exec-target", args, env, streams, directory) != ENOENT) return 31;
     if (stage("exec-missing", args, env, streams, directory) != ENOENT) return 32;
@@ -125,15 +136,16 @@ int main(int argc, char **argv) {
         sibling = queued || !strcmp(mode, "sibling");
         overlap = !strcmp(mode, "overlap");
         bool handoff = !strcmp(mode, "dash-handoff");
-        bool dash = contention || queued || handoff || !strcmp(mode, "dash");
+        dashNative = !strcmp(mode, "dash-native");
+        bool dash = contention || queued || handoff || dashNative || !strcmp(mode, "dash");
         if (dash) {
-            // exec hands the only interpreter to its successor after returning.
+            // Exercise handoff and release with a single interpreter.
             extern int numDashCommands;
             numDashCommands = 1;
             target = "dash";
         }
         useImage = dash || shared || !strcmp(mode, "framework") || !strcmp(mode, "main");
-        if (shared || !strcmp(mode, "framework")) target = "image-target";
+        if (shared || dashNative || !strcmp(mode, "framework")) target = "image-target";
         if (signal(SIGUSR1, SIG_IGN) == SIG_ERR) return 82;
         staged = dispatch_semaphore_create(0);
         resumeSource = dispatch_semaphore_create(0);
