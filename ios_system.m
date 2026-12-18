@@ -3759,6 +3759,16 @@ int ios_dup2(int fd1, int fd2)
     return fd2;
 }
 
+// A command substitution can run while Dash is still expanding a pipeline
+// stage. Move its pending redirects aside without touching the active streams.
+void ios_exchangeChildStreams(FILE *streams[3]) {
+    FILE *pending[] = {child_stdin, child_stdout, child_stderr};
+    child_stdin = streams[0];
+    child_stdout = streams[1];
+    child_stderr = streams[2];
+    memcpy(streams, pending, sizeof(pending));
+}
+
 /* Normally, a command that wants to send output to different streams calls dup2, then fork and exec.
    ios_system() is ready for that. Sometimes, command (eg in dash) just call dup2 and expect the
    output to be redirected. This function sends the result of dup2 to stdin, stdout, stderr and stores
