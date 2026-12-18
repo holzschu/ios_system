@@ -245,6 +245,27 @@ static const int MaxDashCommands = 6; // const so we can allocate an array
 int numDashCommands = MaxDashCommands; // Apps can overwrite this
 static bool dashIsRunning[MaxDashCommands];
 static int currentDashCommand = 0;
+static pthread_mutex_t dashMutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Each Dash framework owns one parser stack. A shell entered by exec must
+// reserve its copy too, before a nested script can start another interpreter.
+static int reserveDashInterpreter(void) {
+    pthread_mutex_lock(&dashMutex);
+    int limit = MIN(numDashCommands, MaxDashCommands);
+    int slot = currentDashCommand < limit ? currentDashCommand++ : 0;
+    while (slot < limit && dashIsRunning[slot]) slot++;
+    if (slot < limit) dashIsRunning[slot] = true;
+    else slot = -1;
+    pthread_mutex_unlock(&dashMutex);
+    return slot;
+}
+
+static void releaseDashInterpreter(int slot) {
+    pthread_mutex_lock(&dashMutex);
+    dashIsRunning[slot] = false;
+    pthread_mutex_unlock(&dashMutex);
+}
+
 // multiple ssh (limit to 2):
 static const int MaxSshCommands = 2; // const so we can allocate an array
 int numSshCommands = MaxSshCommands; // Apps can overwrite this
@@ -769,6 +790,20 @@ static bool ownedCommandCancelled(functionParameters *parameters) {
 static void *run_function(void *parameters);
 static void cleanup_function(void *parameters);
 
+static void failOwnedCommand(functionParameters *parameters, int error) {
+    ios_storePidStatus(ios_currentPid(), 126);
+    // Release the allocated synthetic PID before cleanup waits on pid_mtx.
+    ios_storeThreadId(0);
+    sessionParameters *session = parameters->session;
+    int cancellation;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
+    fprintf(parameters->stderr, "Cannot start native command: %s\n", strerror(error));
+    parameters->argv_ref = parameters->argv;
+    cleanup_function(parameters);
+    session->global_errno = 126;
+    pthread_setcancelstate(cancellation, NULL);
+}
+
 static int createOwnedCommand(volatile pthread_t *thread, functionParameters *parameters) {
     prepareOwnedCommand(parameters);
     // Experimental: increase the thread stack size for wasm3
@@ -779,19 +814,7 @@ static int createOwnedCommand(volatile pthread_t *thread, functionParameters *pa
         pthread_attr_setstacksize(&thread_attr , 1024 * 1024);
     }
     int error = pthread_create((pthread_t *)thread, &thread_attr, run_function, parameters);
-    if (error) {
-        ios_storePidStatus(ios_currentPid(), 126);
-        // Release the allocated synthetic PID before cleanup waits on pid_mtx.
-        ios_storeThreadId(0);
-        sessionParameters *session = parameters->session;
-        int cancellation;
-        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
-        fprintf(parameters->stderr, "Cannot start native command: %s\n", strerror(error));
-        parameters->argv_ref = parameters->argv;
-        cleanup_function(parameters);
-        session->global_errno = 126;
-        pthread_setcancelstate(cancellation, NULL);
-    }
+    if (error) failOwnedCommand(parameters, error);
     return error;
 }
 
@@ -1084,9 +1107,9 @@ static void cleanup_function(void* parameters) {
     } else if ([TeXcommands containsObject: commandNameString]) {
         ios_log("Ending a TeX command: %d", p->numInterpreter);
         TeXIsRunning[p->numInterpreter] = false;
-    } else if (strcmp(commandName, "dash") == 0) {
+    } else if (p->dashInterpreter) {
         ios_log("Ending a dash command: %d", p->numInterpreter);
-        dashIsRunning[p->numInterpreter] = false;
+        releaseDashInterpreter(p->numInterpreter);
     } else if ((strcmp(commandName, "ssh") == 0)) {
         ios_log("Ending a ssh command: %d", p->numInterpreter);
         sshIsRunning[p->numInterpreter] = false;
@@ -4495,6 +4518,7 @@ static int resolveRegisteredWorkerImage(const char *image, int (**entrypoint)(in
 typedef struct workerExec {
     int (*entry)(int, char **);
     void *handle;
+    int dashSlot;
     int argc, envc, directory;
     char *image, **argv, **original, **env;
     FILE *streams[3];
@@ -4520,6 +4544,7 @@ static void freeWorkerExec(workerExec *next) {
     }
     if (next->directory >= 0) close(next->directory);
     if (next->handle) dlclose(next->handle);
+    if (next->dashSlot >= 0) releaseDashInterpreter(next->dashSlot);
     for (int i = 0; i < next->argc; i++) free(next->original[i]);
     for (int i = 0; i < next->envc; i++) free(next->env[i]);
     free(next->env);
@@ -4547,7 +4572,7 @@ static int copyExecVector(char *const input[], char ***output, int *count) {
 
 // Only the packaged catalog may introduce a framework at exec. The mutable
 // registry can disable or replace a command but cannot supply a loader path.
-static int loadWorkerReplacement(const char *image, workerExec *next) {
+static int loadWorkerReplacement(const char *image, workerExec *next, int currentDashSlot) {
     NSString *key = @(image);
     NSURL *url = [NSBundle.mainBundle URLForResource:@"commandDictionary" withExtension:@"plist"];
     if (!url) return ENOTSUP;
@@ -4563,6 +4588,20 @@ static int loadWorkerReplacement(const char *image, workerExec *next) {
     NSString *installName = [@"@rpath/" stringByAppendingString:relative];
     // The app catalog omits @rpath/. Never resolve a framework against the guest cwd.
     if (![library isEqualToString:installName] && ![library isEqualToString:relative]) return ENOTSUP;
+    if ([name isEqualToString:@"dash"]) {
+        // A Dash-to-Dash exec enters the replacement only after the current
+        // parser returns. The root keeps its reservation until cleanup.
+        int slot = currentDashSlot;
+        if (slot < 0) {
+            slot = reserveDashInterpreter();
+            if (slot < 0) return EBUSY;
+            next->dashSlot = slot;
+        }
+        if (slot > 0) {
+            NSString *copy = [NSString stringWithFormat:@"dash%c", 'A' + slot - 1];
+            installName = [NSString stringWithFormat:@"@rpath/%@.framework/%@", copy, copy];
+        }
+    }
     next->handle = dlopen(installName.UTF8String, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     if (!next->handle) return ENOEXEC;
     next->entry = dlsym(next->handle, symbol.UTF8String);
@@ -4595,6 +4634,7 @@ static int stageCommandExec(const char *image, char *const argv[], char *const e
     for (int i = 0; i < 3; i++) if (fcntl(streams[i], F_GETFD) < 0) return errno;
     workerExec *next = calloc(1, sizeof(*next));
     if (!next) return ENOMEM;
+    next->dashSlot = -1;
     next->entry = entry;
     next->directory = fcntl(directory, F_DUPFD_CLOEXEC, 0);
     if (next->directory < 0) error = errno;
@@ -4621,7 +4661,7 @@ static int stageCommandExec(const char *image, char *const argv[], char *const e
         // Framework initializers run synchronously inside dlopen. Reserve the
         // slot before they can attempt a second exec on this root.
         root->replacement = next;
-        if (!entry) error = loadWorkerReplacement(image, next);
+        if (!entry) error = loadWorkerReplacement(image, next, root->dashInterpreter ? root->numInterpreter : -1);
         if (error) root->replacement = NULL;
     }
     if (error) freeWorkerExec(next);
@@ -5698,43 +5738,23 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                         }
                     }
                 }
-            } else if ([commandName hasPrefix: @"dash"]) {
-                // Ability to start multiple dash commands:
-                // start by increasing the number of the interpreter, until we're out.
-                int numInterpreter = 0;
-                if (currentDashCommand < numDashCommands) {
-                    numInterpreter = currentDashCommand;
-                    currentDashCommand++;
-                } else {
-                    NSDate *start = [NSDate date];
-                    NSDate *now = [NSDate date];
-                    NSTimeInterval timeInterval = [now timeIntervalSinceDate:start];
-                    bool timeout = true;
-                    while (timeInterval < 1) { // keep trying for 1 second
-                        while  (numInterpreter < numDashCommands) {
-                            if (dashIsRunning[numInterpreter] == false) {
-                                timeout = false;
-                                break;
-                            }
-                            numInterpreter++;
-                        }
-                        if (!timeout) break; // need to break twice!
-                        numInterpreter = 0;
-                        now = [NSDate date];
-                        timeInterval = [now timeIntervalSinceDate:start];
-                    }
-                    if (timeout) {
-                        display_alert(@"Too many dash scripts", @"There are too many dash scripts running at the same time. Try closing some of them.");
-                        ios_log("%{public}@", @"Too many dash scripts running simultaneously.\n");
-                        function = &too_many_scripts;
-                        functionName = @"notAValidCommand";
-                        currentSession->global_errno = ENOENT;
-                        argv[0][0] = 'x'; // prevent reinitialization in cleanup_function
+            } else if (isDash) {
+                int numInterpreter = reserveDashInterpreter();
+                if (numInterpreter < 0) {
+                    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:1];
+                    while (numInterpreter < 0 && deadline.timeIntervalSinceNow > 0) {
+                        usleep(10000);
+                        numInterpreter = reserveDashInterpreter();
                     }
                 }
-                if ((numInterpreter >= 0) && (numInterpreter < numDashCommands)) {
+                if (numInterpreter < 0) {
+                    display_alert(@"Too many dash scripts", @"There are too many dash scripts running at the same time. Try closing some of them.");
+                    ios_log("%{public}@", @"Too many dash scripts running simultaneously.\n");
+                    function = &too_many_scripts;
+                    functionName = @"notAValidCommand";
+                    currentSession->global_errno = ENOENT;
+                } else {
                     params->numInterpreter = numInterpreter;
-                    dashIsRunning[numInterpreter] = true;
                     params->dashInterpreter = isDash;
                     ios_log("Starting a dash shell: %d", params->numInterpreter);
                     if (numInterpreter > 0) {
@@ -5968,13 +5988,24 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                     NSURL* currentURL = [NSURL fileURLWithPath:currentPath];
                     NSFileCoordinator *fileCoordinator =  [[NSFileCoordinator alloc] initWithFilePresenter:nil];
                     __block volatile pthread_t _tid = NULL;
-                    [fileCoordinator coordinateWritingItemAtURL:currentURL options:0 error:NULL byAccessor:^(NSURL *currentURL) {
+                    __block bool entered = false;
+                    NSError *coordinationError = nil;
+                    [fileCoordinator coordinateWritingItemAtURL:currentURL options:0 error:&coordinationError byAccessor:^(NSURL *currentURL) {
+                        entered = true;
                         currentSession->isMainThread = false;
                         params->storeMainThread = true;
                         if (createOwnedCommand(&_tid, params) != 0) return;
                         // ios_storeThreadId(_tid);
                         if (!shouldJoin) pthread_detach(_tid); // a thread must be either joined or detached
                     }];
+                    // A refused coordinated write skips the accessor. No
+                    // thread can release the reserved interpreter in that case.
+                    if (!entered) {
+                        prepareOwnedCommand(params);
+                        int error = [coordinationError.domain isEqualToString:NSPOSIXErrorDomain]
+                            ? (int)coordinationError.code : EIO;
+                        failOwnedCommand(params, error);
+                    }
                     // Wait for this process to finish:
 					if (shouldJoin && (_tid != NULL)) {
 						pthread_join(_tid, NULL);
@@ -6015,6 +6046,7 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                 }
             }
         } else {
+            if (params->dashInterpreter) releaseDashInterpreter(params->numInterpreter);
             fprintf(params->stderr, "%s: command not found\n", argv[0]);
             ios_log("%{public}.*s%s: command not found\n", COMMAND_LOG_ARGS(argv[0]));
             free(argv);

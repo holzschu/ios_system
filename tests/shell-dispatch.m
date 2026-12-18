@@ -22,6 +22,7 @@ int shell_dispatch_worker_fixture(int argc, char **argv) {
     int streams[] = {fileno(thread_stdin), fileno(thread_stdout), fileno(thread_stderr)};
     char *args[] = {"/bin/sh", "-ec",
         "test -f cwd-witness; test \"$PATH\" = /shell-dispatch-path; "
+        "dash -c 'printf nested'; "
         "printf '<%s|%s>\\n' \"$0\" \"$1\"; exit 23",
         "stock-probe", "two words; $HOME | *", NULL};
     char *env[] = {"PATH=/shell-dispatch-path", NULL};
@@ -225,25 +226,40 @@ int main(int argc, char **argv) {
             ![@"cwd" writeToFile:@"worker-cwd/cwd-witness" atomically:YES
                         encoding:NSUTF8StringEncoding error:NULL]) return 2;
         replaceCommand(@"shell-dispatch-worker", @"shell_dispatch_worker_fixture", false);
-        FILE *workerOutput = tmpfile();
-        if (!workerOutput) return 2;
-        ios_setStreams(stdin, workerOutput, stderr);
-        thread_stdout = workerOutput;
-        joinMainThread = false;
-        pid_t workerPid = ios_fork();
-        char *workerArgs[] = {"shell-dispatch-worker", NULL};
-        int admission = workerPid < 0 ? errno :
-            ios_start_registered_worker_root("shell-dispatch-worker", workerArgs);
-        int status = 0;
-        int code = !admission && ios_full_waitpid(workerPid, &status, 0) == workerPid && WIFEXITED(status)
-            ? WEXITSTATUS(status) : -1;
-        bool passed = code == 23 && streamContainsExactly(workerOutput, "<stock-probe|two words; $HOME | *>\n");
-        fprintf(stderr, "registered stock sh spawn: %s (admission %d, waited %d)\n",
-                passed ? "PASS" : "FAIL", admission, code);
-        ios_setStreams(stdin, stdout, stderr);
-        thread_stdout = stdout;
-        fclose(workerOutput);
-        failed |= !passed;
+        int originalDirectory = open(".", O_RDONLY | O_DIRECTORY);
+        if (originalDirectory < 0) return 2;
+        // Force one refusal, then leave exactly enough room for both shells.
+        // A single leaked reservation would prevent the next nested call.
+        extern int numDashCommands;
+        int capacity = numDashCommands;
+        for (int attempt = 0; attempt <= 8; attempt++) {
+            numDashCommands = attempt ? 2 : 0;
+            FILE *workerOutput = tmpfile();
+            if (!workerOutput) return 2;
+            ios_setStreams(stdin, workerOutput, stderr);
+            thread_stdout = workerOutput;
+            joinMainThread = false;
+            pid_t workerPid = ios_fork();
+            char *workerArgs[] = {"shell-dispatch-worker", NULL};
+            int admission = workerPid < 0 ? errno :
+                ios_start_registered_worker_root("shell-dispatch-worker", workerArgs);
+            int status = 0;
+            int code = !admission && ios_full_waitpid(workerPid, &status, 0) == workerPid && WIFEXITED(status)
+                ? WEXITSTATUS(status) : -1;
+            bool passed = attempt
+                ? code == 23 && streamContainsExactly(workerOutput, "nested<stock-probe|two words; $HOME | *>\n")
+                : code == 26 && streamContainsExactly(workerOutput, "");
+            fprintf(stderr, "registered stock sh spawn: %s (admission %d, waited %d)\n",
+                    passed ? "PASS" : "FAIL", admission, code);
+            ios_setStreams(stdin, stdout, stderr);
+            thread_stdout = stdout;
+            fclose(workerOutput);
+            failed |= !passed;
+            if (ios_fchdir(originalDirectory)) return 2;
+            if (!passed) break;
+        }
+        numDashCommands = capacity;
+        close(originalDirectory);
         alarm(0);
         return failed;
     }
