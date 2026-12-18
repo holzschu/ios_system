@@ -37,7 +37,19 @@ static int observeKill(pthread_t thread, int sig) {
     return result;
 }
 
+static dispatch_semaphore_t retiring, resumeDetach;
+
+void watch_detach(dispatch_semaphore_t entered, dispatch_semaphore_t resume) {
+    retiring = entered;
+    resumeDetach = resume;
+    watch_command_thread();
+}
+
 static int observeDetach(pthread_t thread) {
+    if (thread == atomic_load(&watched) && retiring) {
+        dispatch_semaphore_signal(retiring);
+        dispatch_semaphore_wait(resumeDetach, DISPATCH_TIME_FOREVER);
+    }
     int result = pthread_detach(thread);
     if (!result && thread == atomic_load(&watched)) {
         atomic_fetch_add(&releases, 1);

@@ -689,7 +689,8 @@ static void clearRootThread(sessionParameters *session) {
     pthread_cond_broadcast(&rootThreadCleared);
     pthread_mutex_unlock(&rootThreadMutex);
 }
-extern void ios_releaseBackgroundThread(pthread_t thread);
+extern pid_t ios_restoreCommandThread(pthread_t thread, bool background);
+extern void ios_completeCommandThread(pid_t pid, pthread_t thread);
 extern void ios_releaseBackgroundThreadId(pid_t pid);
 extern void ios_storeThreadIdForPid(pid_t pid, pthread_t thread);
 extern pid_t ios_callerReservedPid(void);
@@ -1209,15 +1210,10 @@ static void cleanup_function(void* parameters) {
     if (!ownsDash) finishCommandImage(p, current_thread);
     // Keep parameters alive while the cancellation list still references them.
     if (p->restorePaneInput) ios_stopInteractive();
-    if (p->commandStarted && backgroundCommand) {
-        // If it's a background command, call ios_releaseBackgroundThread:
-        // NSLog(@"Releasing a backgroundCommand\n");
-        ios_releaseBackgroundThread(current_thread);
-    } else if (p->commandStarted) {
-        if (toNonInteractive) {
-            ios_stopInteractive();
-        }
-        ios_releaseThread(current_thread);
+    pid_t retiring = -1;
+    if (p->commandStarted) {
+        if (!backgroundCommand && toNonInteractive) ios_stopInteractive();
+        retiring = ios_restoreCommandThread(current_thread, backgroundCommand);
     }
     if (p->commandStarted && currentSession->current_command_root_thread == current_thread) {
         clearRootThread(currentSession);
@@ -1237,8 +1233,10 @@ static void cleanup_function(void* parameters) {
         }
         pthread_mutex_unlock(&auxiliaryMutex);
     }
-    ios_cleanupEnd();
     ios_log("returning from cleanup_function, session: %{public}s\n", (char*)currentSession->context);
+    // A caller can close the session as soon as waitpid reports completion.
+    ios_completeCommandThread(retiring, current_thread);
+    ios_cleanupEnd();
     leaveOwnedCommand(p);
     free(p->registeredRootImage);
     free(parameters);

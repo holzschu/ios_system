@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static dispatch_semaphore_t restoring, primaryDone, release, returned;
@@ -12,6 +13,8 @@ static BOOL (*changeDirectory)(id, SEL, NSString *);
 static _Thread_local bool auxiliary;
 static pid_t child;
 static bool cancelJoin;
+static pid_t premature;
+static void (*watchDetach)(dispatch_semaphore_t, dispatch_semaphore_t);
 static char tag[] = "auxiliary-wait";
 static void (*watchResize)(dispatch_semaphore_t);
 
@@ -26,7 +29,8 @@ static BOOL pauseRestore(id manager, SEL selector, NSString *path) {
 
 int wait_child_main(int argc, char **argv) {
     if (watchResize) watchResize(release);
-    auxiliary = true;
+    if (watchDetach) watchDetach(restoring, release);
+    else auxiliary = true;
     return 0;
 }
 
@@ -34,6 +38,11 @@ int wait_primary_main(int argc, char **argv) {
     child = ios_fork();
     ios_system("wait-child");
     dispatch_semaphore_wait(restoring, DISPATCH_TIME_FOREVER);
+    if (watchDetach) {
+        premature = ios_full_waitpid(child, NULL, WNOHANG);
+        dispatch_semaphore_signal(release);
+        return 0;
+    }
     dispatch_semaphore_signal(primaryDone);
     if (watchResize && !cancelJoin) dispatch_semaphore_wait(returned, DISPATCH_TIME_FOREVER);
     return 0;
@@ -57,6 +66,10 @@ int main(int argc, char **argv) {
             resizeResult = dlsym(RTLD_DEFAULT, "resize_result");
             if (!watchResize || !resizeResult) return 2;
         }
+        if (argc == 2 && !strcmp(argv[1], "completion")) {
+            watchDetach = dlsym(RTLD_DEFAULT, "watch_detach");
+            if (!watchDetach) return 2;
+        }
         initializeEnvironment();
         ios_switchSession(tag);
         ios_setStreams(stdin, stdout, stderr);
@@ -67,6 +80,13 @@ int main(int argc, char **argv) {
         primaryDone = dispatch_semaphore_create(0);
         release = dispatch_semaphore_create(0);
         returned = dispatch_semaphore_create(0);
+        if (watchDetach) {
+            ios_system("wait-primary");
+            ios_waitpid(child);
+            ios_closeSession(tag);
+            fprintf(stderr, "waitpid before auxiliary detach=%d\n", premature);
+            return premature != 0;
+        }
         Method method = class_getInstanceMethod(NSFileManager.class, @selector(changeCurrentDirectoryPath:));
         changeDirectory = (void *)method_setImplementation(method, (IMP)pauseRestore);
         if (cancelJoin) {

@@ -706,40 +706,31 @@ char** environmentVariables(pid_t pid) {
 }
 
 extern int chdir_nolock(const char* path); // defined in ios_system.m
+// Keep the PID occupied while the command withdraws its session handles.
+__attribute__((visibility("hidden")))
+pid_t ios_restoreCommandThread(pthread_t thread, bool background) {
+    if (!thread) return -1;
+    for (pid_t pid = 0; pid < IOS_FIRST_WORKER_PID; pid++) {
+        if (thread_ids[pid] != thread) continue;
+        if (!background) chdir_nolock(previousDirectory[pid]);
+        ios_restoreParentPid(pid);
+        return pid;
+    }
+    return -1;
+}
+
+__attribute__((visibility("hidden")))
+void ios_completeCommandThread(pid_t pid, pthread_t thread) {
+    if (pid >= 0 && atomic_compare_exchange_strong(&thread_ids[pid], &thread, NULL))
+        notify_thread_completion();
+}
+
 void ios_releaseThread(pthread_t thread) {
-    if (thread == NULL) {
-        return;
-    }
-    // TODO: this is inefficient. Replace with NSMutableArray?
-    for (int p = 0; p < IOS_FIRST_WORKER_PID; p++) {
-        if (thread_ids[p] == thread) {
-            // fprintf(stderr, "Found Id %d\n", p);
-            // Don't reset the environment; sometimes, commands try to change the environment while it is being erased.
-            // resetEnvironment(p);
-            // fprintf(stderr, "Reset current directory to %s because process %d terminates\n", previousDirectory[p], p);
-            // Restore cwd before publishing completion to ios_waitpid callers.
-            chdir_nolock(previousDirectory[p]);
-            ios_restoreParentPid(p);
-            thread_ids[p] = NULL;
-            notify_thread_completion();
-            return;
-        }
-    }
-    // fprintf(stderr, "Not found\n");
+    ios_completeCommandThread(ios_restoreCommandThread(thread, false), thread);
 }
 
 void ios_releaseBackgroundThread(pthread_t thread) {
-    // Same as ios_releaseThread, but do not reset the directory.
-    for (int p = 0; p < IOS_FIRST_WORKER_PID; p++) {
-        if (thread_ids[p] == thread) {
-            // fprintf(stderr, "Found Id %d\n", p);
-            ios_restoreParentPid(p);
-            thread_ids[p] = NULL;
-            notify_thread_completion();
-            return;
-        }
-    }
-    // fprintf(stderr, "Not found\n");
+    ios_completeCommandThread(ios_restoreCommandThread(thread, true), thread);
 }
 
 void ios_releaseBackgroundThreadId(pid_t pid) {
