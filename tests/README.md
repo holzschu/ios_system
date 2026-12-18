@@ -127,6 +127,8 @@ xcrun simctl spawn "$SIMULATOR_UDID" "$PWD/.build/owned-cancellation-check/owned
 
 Against the caller-owned-stream baseline without cancellation, the same executable exits 124 after five seconds. With cancellation it exits 0 and prints `redirected child cancelled; next command exact output: PASS`. This test does not qualify physical-device behavior or cancellation of native code without cancellation points.
 
+With the Dash frameworks on the probe’s run path, append `dash` to the probe invocation to cancel a nested shell while the only interpreter is busy. The next `ios_fork` and Dash command must complete and print exactly `NEXT` followed by a newline. Without launch protection the parent can deadlock on the PID lock during cancellation.
+
 # Foreground command input
 
 `input-lease.m` lends a pipe to a native command while keeping a separate command-tree registration. It sends `INPUT\n` and EOF, waits through cleanup, closes the input itself and checks that a subsequent command produces the exact combined `INPUT\nNEXT\n`. The same executable resolves `ashell_register_command_input` with `dlsym` and runs against the cancellation prerequisite without that API.

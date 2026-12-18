@@ -249,20 +249,43 @@ static pthread_mutex_t dashMutex = PTHREAD_MUTEX_INITIALIZER;
 
 // Each Dash framework owns one parser stack. A shell entered by exec must
 // reserve its copy too, before a nested script can start another interpreter.
-static int reserveDashInterpreter(void) {
+static dispatch_group_t dashAvailable;
+
+static int reserveDashInterpreter(bool wait) {
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC);
     pthread_mutex_lock(&dashMutex);
     int limit = MIN(numDashCommands, MaxDashCommands);
-    int slot = currentDashCommand < limit ? currentDashCommand++ : 0;
-    while (slot < limit && dashIsRunning[slot]) slot++;
-    if (slot < limit) dashIsRunning[slot] = true;
-    else slot = -1;
+    while (limit > 0) {
+        int slot = currentDashCommand < limit ? currentDashCommand++ : 0;
+        while (slot < limit && dashIsRunning[slot]) slot++;
+        if (slot < limit) {
+            dashIsRunning[slot] = true;
+            pthread_mutex_unlock(&dashMutex);
+            return slot;
+        }
+        if (!wait) break;
+        // A pending ios_fork still owns the PID lock. Wait for a release
+        // without adding a pthread cancellation point before thread startup.
+        if (!dashAvailable) {
+            dashAvailable = dispatch_group_create();
+            dispatch_group_enter(dashAvailable);
+        }
+        dispatch_group_t available = dashAvailable;
+        pthread_mutex_unlock(&dashMutex);
+        if (dispatch_group_wait(available, deadline)) return -1;
+        pthread_mutex_lock(&dashMutex);
+    }
     pthread_mutex_unlock(&dashMutex);
-    return slot;
+    return -1;
 }
 
 static void releaseDashInterpreter(int slot) {
     pthread_mutex_lock(&dashMutex);
     dashIsRunning[slot] = false;
+    if (dashAvailable) {
+        dispatch_group_leave(dashAvailable);
+        dashAvailable = nil;
+    }
     pthread_mutex_unlock(&dashMutex);
 }
 
@@ -516,7 +539,7 @@ extern void ios_waitForThreadCompletion(pid_t pid);
 // pid of the command running on this thread, so exit() can record its status too.
 static __thread pid_t commandPid = -1;
 static __thread functionParameters *runningCommand;
-static void freeWorkerExec(struct workerExec *);
+static int freeWorkerExec(struct workerExec *);
 static int runWorkerExec(functionParameters *);
 
 bool ios_is_registered_worker_root(void) {
@@ -991,11 +1014,12 @@ static void cleanup_function(void* parameters) {
         currentSession->activePager = FALSE;
     }
     runningCommand = NULL;
+    int replacementSlot = -1;
     if (p->replacement) {
         thread_stdin = p->stdin;
         thread_stdout = p->stdout;
         thread_stderr = p->stderr;
-        freeWorkerExec(p->replacement);
+        replacementSlot = freeWorkerExec(p->replacement);
     }
     if (p->commandStarted) {
         fcntl(fileno(thread_stdin), F_SETNOSIGPIPE);
@@ -1107,9 +1131,6 @@ static void cleanup_function(void* parameters) {
     } else if ([TeXcommands containsObject: commandNameString]) {
         ios_log("Ending a TeX command: %d", p->numInterpreter);
         TeXIsRunning[p->numInterpreter] = false;
-    } else if (p->dashInterpreter) {
-        ios_log("Ending a dash command: %d", p->numInterpreter);
-        releaseDashInterpreter(p->numInterpreter);
     } else if ((strcmp(commandName, "ssh") == 0)) {
         ios_log("Ending a ssh command: %d", p->numInterpreter);
         sshIsRunning[p->numInterpreter] = false;
@@ -1148,6 +1169,8 @@ static void cleanup_function(void* parameters) {
     }
     pthread_mutex_unlock(&commandSignalMutex);
     closeCommandImage(p->dlHandle);
+    if (p->dashInterpreter) releaseDashInterpreter(p->numInterpreter);
+    if (replacementSlot >= 0) releaseDashInterpreter(replacementSlot);
     // Keep parameters alive while the cancellation list still references them.
     if (isLastThread) {
         ios_log("Terminating lastthread of currentSession %p lastThreadId %p pid: %d\n", current_thread, currentSession->lastThreadId, ios_currentPid());
@@ -4545,8 +4568,9 @@ typedef struct workerExec {
     bool dispatched;
 } workerExec;
 
-static void freeWorkerExec(workerExec *next) {
-    if (!next) return;
+// A dispatched replacement transfers its image to the root. The caller
+// releases its parser slot only when the corresponding image has closed.
+static int freeWorkerExec(workerExec *next) {
     ashell_unregister_owned_streams(&next->registration);
     for (int i = 0; i < 3; i++) {
         FILE *stream = next->streams[i];
@@ -4563,7 +4587,7 @@ static void freeWorkerExec(workerExec *next) {
     }
     if (next->directory >= 0) close(next->directory);
     if (next->handle) dlclose(next->handle);
-    if (next->dashSlot >= 0) releaseDashInterpreter(next->dashSlot);
+    int slot = next->dashSlot;
     for (int i = 0; i < next->argc; i++) free(next->original[i]);
     for (int i = 0; i < next->envc; i++) free(next->env[i]);
     free(next->env);
@@ -4571,6 +4595,7 @@ static void freeWorkerExec(workerExec *next) {
     free(next->argv);
     free(next->image);
     free(next);
+    return slot;
 }
 
 static int copyExecVector(char *const input[], char ***output, int *count) {
@@ -4612,7 +4637,7 @@ static int loadWorkerReplacement(const char *image, workerExec *next, int curren
         // parser returns. The root keeps its reservation until cleanup.
         int slot = currentDashSlot;
         if (slot < 0) {
-            slot = reserveDashInterpreter();
+            slot = reserveDashInterpreter(false);
             if (slot < 0) return EBUSY;
             next->dashSlot = slot;
         }
@@ -4683,7 +4708,10 @@ static int stageCommandExec(const char *image, char *const argv[], char *const e
         if (!entry) error = loadWorkerReplacement(image, next, root->dashInterpreter ? root->numInterpreter : -1);
         if (error) root->replacement = NULL;
     }
-    if (error) freeWorkerExec(next);
+    if (error) {
+        int slot = freeWorkerExec(next);
+        if (slot >= 0) releaseDashInterpreter(slot);
+    }
     return error;
 }
 
@@ -4808,6 +4836,7 @@ int ios_system(const char *inputCmd) {
 static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
     ios_log("command = %{public}.*s%s pid= %d\n", COMMAND_LOG_ARGS(inputCmd), ios_currentPid());
 
+    int dashCancellation = -1;
     char* command;
     // The names of the files for stdin, stdout, stderr
     char* inputFileName = 0;
@@ -5758,14 +5787,10 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                     }
                 }
             } else if (isDash) {
-                int numInterpreter = reserveDashInterpreter();
-                if (numInterpreter < 0) {
-                    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:1];
-                    while (numInterpreter < 0 && deadline.timeIntervalSinceNow > 0) {
-                        usleep(10000);
-                        numInterpreter = reserveDashInterpreter();
-                    }
-                }
+                // Cancellation while waiting or scanning FDs would unwind
+                // the parent while it still owns the child's PID lock.
+                pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &dashCancellation);
+                int numInterpreter = reserveDashInterpreter(true);
                 if (numInterpreter < 0) {
                     display_alert(@"Too many dash scripts", @"There are too many dash scripts running at the same time. Try closing some of them.");
                     ios_log("%{public}@", @"Too many dash scripts running simultaneously.\n");
@@ -6027,6 +6052,8 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                     }
                     // Wait for this process to finish:
 					if (shouldJoin && (_tid != NULL)) {
+						if (dashCancellation != -1) pthread_setcancelstate(dashCancellation, NULL);
+						dashCancellation = -1;
 						pthread_join(_tid, NULL);
 						// If there are auxiliary process, also wait for them:
 						if (currentSession->lastThreadId > 0) pthread_join(currentSession->lastThreadId, NULL);
@@ -6042,6 +6069,8 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                         // ios_storeThreadId(_tid);
                         // Wait for this process to finish:
                         if (shouldJoin) {
+                            if (dashCancellation != -1) pthread_setcancelstate(dashCancellation, NULL);
+                            dashCancellation = -1;
                             pthread_join(_tid, NULL);
                             // If there are auxiliary process, also wait for them:
                             if (currentSession->lastThreadId > 0) pthread_join(currentSession->lastThreadId, NULL);
@@ -6065,7 +6094,6 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                 }
             }
         } else {
-            if (params->dashInterpreter) releaseDashInterpreter(params->numInterpreter);
             fprintf(params->stderr, "%s: command not found\n", argv[0]);
             ios_log("%{public}.*s%s: command not found\n", COMMAND_LOG_ARGS(argv[0]));
             free(argv);
@@ -6082,6 +6110,7 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
                 && (handle != RTLD_MAIN_ONLY)
                 && (handle != RTLD_DEFAULT) && (handle != RTLD_NEXT))
                 dlclose(handle);
+            if (params->dashInterpreter) releaseDashInterpreter(params->numInterpreter);
             free(params); // Allocated in ios_system
             currentSession->global_errno = 127;
             ios_storePidStatus(ios_currentPid(), 127);
@@ -6097,6 +6126,7 @@ static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
     ios_log("returning from ios_system, global_errno= %d\n", currentSession->global_errno);
     free(shellName);
     free(originalCommand); // releases cmd, which was a strdup of inputCommand
+    if (dashCancellation != -1) pthread_setcancelstate(dashCancellation, NULL);
     // A pipeline reader can still be waiting for its producer to run.
     if (thread_stdin && !callerOwnsStream(thread_stdin) && ftrylockfile(thread_stdin) == 0) {
         fflush(thread_stdin);
