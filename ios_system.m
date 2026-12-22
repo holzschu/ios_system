@@ -1245,8 +1245,8 @@ static bool workerRequired(const char *name) {
 
 // Heavy commands selected by the app must leave the extension before execution.
 // This policy never changes strict POSIX spawn admission or runs recursively in the host.
-static bool hostWanted(const char *name, const char* argument) {
-    if (ios_getenv("ASHELL_WORKER_PID") == NULL || name == NULL || workerRequired(name)) return false;
+static bool hostWantedAt(const char *name, const char *argument, int directory) {
+    if (name == NULL || workerRequired(name)) return false;
     const char *list = ios_getenv("ASHELL_HOST_COMMANDS");
     if (list == NULL) return false;
     size_t length = strlen(name);
@@ -1262,7 +1262,7 @@ static bool hostWanted(const char *name, const char* argument) {
                 // Let's put the threshold at 10 MB to be sure
                 // Keep the host fallback for unknown sizes and follow symlinks to the module.
                 struct stat sb;
-                if (argument && stat(argument, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_size < 10 * 1024 * 1024) {
+                if (argument && fstatat(directory, argument, &sb, 0) == 0 && S_ISREG(sb.st_mode) && sb.st_size < 10 * 1024 * 1024) {
                     return false;
                 }
             }
@@ -1271,6 +1271,15 @@ static bool hostWanted(const char *name, const char* argument) {
         entry = end;
     }
     return false;
+}
+
+static bool hostWanted(const char *name, const char *argument) {
+    // A shell wrapper may drop the guest PID before starting wasmkit on
+    // another thread. Only this launcher needs the extension's libc marker.
+    bool worker = ios_getenv("ASHELL_WORKER_PID") != NULL;
+    if (!worker && name && !strcmp(name, "wasmkit"))
+        worker = getenv("ASHELL_WORKER_PID") != NULL;
+    return worker && hostWantedAt(name, argument, AT_FDCWD);
 }
 
 // Mirrors ashell_pane_options of a-Shell's NativePane.h (read through dlsym, no link-time dependency).
@@ -1676,7 +1685,7 @@ static ssize_t readSftpEscapeInput(int fd, char *buffer, size_t capacity, bool *
     return (ssize_t)length;
 }
 
-static bool runInWorker(functionParameters *p, int *status, admittedWorker *admitted) {
+static bool runInWorker(functionParameters *p, int *status, admittedWorker *admitted, functionParameters *owner) {
     bool host = admitted == NULL && p->hostCommand != NULL;
     int (*spawn)(const char *, const char *, unsigned, unsigned, const char *const *, int *, void **) = executionAPI("spawn", host);
     int (*spawn_ex)(const char *, const char *, unsigned, unsigned, const char *const *, workerPaneOptions *, int *, void **) = executionAPI("spawn_ex", host);
@@ -1694,6 +1703,11 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
             // Resolution already selected a registry command. Keep that selection in the worker
             // with the stock registry bypass, rather than searching the child's PATH again.
             NSString *argument = [NSString stringWithUTF8String:(i == 0 && host ? p->hostCommand : p->argv[i])];
+            if (host && !argument) {
+                pthread_setcancelstate(cancellationState, NULL);
+                errno = EILSEQ;
+                return false;
+            }
             if (i == 0 && !host) argument = [@"\\" stringByAppendingString:argument];
             [line appendFormat:@"%s'%@'", i ? " " : "", [argument stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
         }
@@ -1711,7 +1725,7 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
         workerPaneOptions options = { sizeof(options), ios_isatty(STDOUT_FILENO) != 0,
             p->stdout != NULL && p->stderr != NULL && fileno(p->stderr) != fileno(p->stdout), -1 };
         // Stock clients prompt from terminal input even with redirected output.
-        if (workerRequired(p->argv[0])) {
+        if (!host && workerRequired(p->argv[0])) {
             options.tty = p->stdin && !p->asyncSpawn && ios_isatty(STDIN_FILENO);
             if (!strcmp(p->argv[0], "sftp")) {
                 ios_stopInteractive();
@@ -1764,7 +1778,8 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
     pthread_mutex_lock(&commandSignalMutex);
     if (p->pid >= 0 && p->pid < IOS_PID_STATUS_SLOTS) {
         // An interrupt can arrive while spawn has cancellation disabled.
-        if (p->cancellationSignal) atomic_store(&pidWorkerSignal[p->pid], p->cancellationSignal);
+        // The registered root owns signals even when exec supplied new arguments and streams.
+        if (owner->cancellationSignal) atomic_store(&pidWorkerSignal[p->pid], owner->cancellationSignal);
         atomic_store(&pidWorkerThread[p->pid], pthread_self());
     }
     pthread_mutex_unlock(&commandSignalMutex);
@@ -1875,7 +1890,7 @@ static bool runInWorker(functionParameters *p, int *status, admittedWorker *admi
     if (run.state == 1) *status = run.status;
     else {
         int error = run.state < 0 ? -run.state : ETIMEDOUT;
-        const char *name = admitted ? admitted->name : p->argv[0];
+        const char *name = admitted ? admitted->name : (host ? p->hostCommand : p->argv[0]);
         fprintf(p->stderr, "%s: %s connection failed: %s\n", name, host ? "host" : "worker", strerror(error));
         fflush(p->stderr);
         *status = 125;
@@ -1965,7 +1980,7 @@ static void *spawnedWorkerMain(void *argument) {
         pthread_mutex_unlock(&sftpEscapeMutex);
     }
     int status = 127;
-    runInWorker(p, &status, &spawned->worker);
+    runInWorker(p, &status, &spawned->worker, p);
     recordPidStatus(status);
     pthread_cleanup_pop(1);
     return NULL;
@@ -2106,6 +2121,18 @@ int ios_posix_spawn_with_secret_input(pid_t *pid, const char *path,
 }
 
 extern void ios_getoptReset(void); // restarts getopt for a new command (getopt.c)
+// A terminal guest needs single keys on both sides of the pane relay.
+// Restore the mode in cleanup even when admission fails or the command is cancelled.
+static void preparePaneInput(functionParameters *owner, const char *path) {
+    if (!path || !ios_isatty(STDIN_FILENO)) return;
+    NSString *module = [NSString stringWithUTF8String:path].lastPathComponent;
+    if (([module isEqualToString:@"nnn"] || [module isEqualToString:@"nnn.wasm"] ||
+         [module isEqualToString:@"nnn.wasm3"]) && !ios_storeInteractive()) {
+        owner->restorePaneInput = true;
+        ios_startInteractive();
+    }
+}
+
 static void* run_function(void* parameters) {
     functionParameters *p = (functionParameters *) parameters;
     currentWebAssemblyCommandOrder = p->webAssemblyOrder;
@@ -2170,17 +2197,8 @@ static void* run_function(void* parameters) {
         pthread_mutex_unlock(&ownedStreamsMutex);
         int retval = 130;
         bool host = p->hostCommand != NULL;
-        // A terminal guest needs single keys on both sides of the pane relay.
-        // Restore the mode in cleanup even when admission fails or the command is cancelled.
-        if (!cancelled && paneInput && ios_isatty(STDIN_FILENO)) {
-            NSString *module = @(p->argv[1]).lastPathComponent;
-            if (([module isEqualToString:@"nnn"] || [module isEqualToString:@"nnn.wasm"] ||
-                 [module isEqualToString:@"nnn.wasm3"]) && !ios_storeInteractive()) {
-                p->restorePaneInput = true;
-                ios_startInteractive();
-            }
-        }
-        if (!cancelled && !((host || p->requiresPaneWorker || p->workerEligible) && runInWorker(p, &retval, NULL))) {
+        if (!cancelled && paneInput) preparePaneInput(p, p->argv[1]);
+        if (!cancelled && !((host || p->requiresPaneWorker || p->workerEligible) && runInWorker(p, &retval, NULL, p))) {
             if (host) {
                 fprintf(p->stderr, "host execution required for %s: %s\n", p->argv[0], strerror(errno));
                 retval = 125;
@@ -4496,7 +4514,7 @@ typedef struct workerExec {
     char *image, **argv, **original, **env;
     FILE *streams[3];
     void *registration;
-    bool dispatched;
+    bool dispatched, forwardToHost, mergedOutput, paneInput;
 } workerExec;
 
 static void freeWorkerExec(workerExec *next) {
@@ -4589,6 +4607,13 @@ static int stageCommandExec(const char *image, char *const argv[], char *const e
     workerExec *next = calloc(1, sizeof(*next));
     if (!next) return ENOMEM;
     next->entry = entry;
+    // A shell can omit ASHELL_WORKER_PID from its environment. The registered
+    // root identifies the worker here. Use its policy before replacing the
+    // environment, and resolve the module in the incoming directory.
+    next->mergedOutput = streams[1] == streams[2];
+    next->forwardToHost = root->registeredRootImage && !strcmp(image, "wasmkit") &&
+        hostWantedAt(image, argv[1], directory);
+    next->paneInput = next->forwardToHost && ios_getenv("TMUX_PANE");
     next->directory = fcntl(directory, F_DUPFD_CLOEXEC, 0);
     if (next->directory < 0) error = errno;
     if (!error && !(next->image = strdup(image))) error = ENOMEM;
@@ -4667,6 +4692,20 @@ static int runWorkerExec(functionParameters *root) {
     ios_getoptReset();
     __db_getopt_reset = 1;
     next->dispatched = true;
+    if (next->forwardToHost) {
+        if (next->paneInput) preparePaneInput(root, next->argv[1]);
+        functionParameters command = {
+            .pid = root->pid, .argc = next->argc, .argv = next->argv,
+            .stdin = thread_stdin, .stdout = thread_stdout,
+            // Staging duplicated the streams separately, even for 2>&1.
+            .stderr = next->mergedOutput ? thread_stdout : thread_stderr,
+            .hostCommand = next->image
+        };
+        int status;
+        if (runInWorker(&command, &status, NULL, root)) return status;
+        fprintf(thread_stderr, "host execution required for %s: %s\n", next->image, strerror(errno));
+        return 125;
+    }
     return next->entry(next->argc, next->argv);
 }
 
