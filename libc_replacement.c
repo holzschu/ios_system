@@ -230,10 +230,10 @@ static int numVariablesSet[IOS_FIRST_WORKER_PID];
 static char** environment[IOS_FIRST_WORKER_PID];
 static char** copyEnvironment[IOS_FIRST_WORKER_PID];
 static char previousDirectory[IOS_FIRST_WORKER_PID][MAXPATHLEN];
-static int previousPid[IOS_FIRST_WORKER_PID];
+static _Atomic(pid_t) previousPid[IOS_FIRST_WORKER_PID];
 
 static int pid_overflow = 0;
-static pid_t current_pid = 0;
+static _Atomic(pid_t) current_pid = 0;
 static _Atomic(pthread_t) ordinaryReservationOwner;
 // We need to lock current_pid during operations
 pthread_mutex_t pid_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -267,6 +267,36 @@ void ios_cleanupWait(void) {
     pthread_setcancelstate(cancellation, NULL);
 }
 
+
+// A new ordinary reservation can need the interpreter held by a pending
+// exec. Wake that exec as soon as the PID changes, even before registration
+// releases pid_mtx. An unrelated worker reservation only delays the exec.
+static void unlockCleanupMutex(void *unused) {
+    (void)unused;
+    pthread_mutex_unlock(&cleanup_mutex);
+}
+
+bool ios_lockExecPid(pid_t pid) {
+    bool acquired = false;
+    pthread_mutex_lock(&cleanup_mutex);
+    pthread_cleanup_push(unlockCleanupMutex, NULL);
+    while (current_pid == pid) {
+        if (!cleanup_counter && pthread_mutex_trylock(&pid_mtx) == 0) {
+            acquired = true;
+            break;
+        }
+        pthread_cond_wait(&cleanup_idle, &cleanup_mutex);
+    }
+    pthread_cleanup_pop(1);
+    return acquired;
+}
+
+void ios_unlockPid(void) {
+    pthread_mutex_lock(&cleanup_mutex);
+    pthread_mutex_unlock(&pid_mtx);
+    pthread_cond_broadcast(&cleanup_idle);
+    pthread_mutex_unlock(&cleanup_mutex);
+}
 
 void makeGlobal(void) {
     copyEnvironment[current_pid] = environment[current_pid];
@@ -313,16 +343,20 @@ static pid_t claimPidSlot(pid_t pid, bool worker) {
     ios_resetPidWorkerState(pid);
     thread_ids[pid] = -1; // Not yet started
     if (worker) {
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
     } else {
+        // Link the new slot before a retiring predecessor can unlink itself.
+        pthread_mutex_lock(&cleanup_mutex);
         pid_t parent = current_pid;
-        char **currentEnvironment = environmentVariables(parent);
+        previousPid[pid] = parent;
         current_pid = pid;
+        pthread_cond_broadcast(&cleanup_idle);
+        pthread_mutex_unlock(&cleanup_mutex);
+        char **currentEnvironment = environmentVariables(parent);
         numVariablesSet[pid] = 0;
         environment[pid] = NULL;
         storeEnvironment(currentEnvironment);
         getwd(previousDirectory[pid]);
-        previousPid[pid] = parent;
         atomic_store(&ordinaryReservationOwner, pthread_self());
         // Ordinary command registration releases pid_mtx.
     }
@@ -335,7 +369,7 @@ static pid_t ios_nextAvailablePid(bool worker) {
     if (worker) {
         for (pid_t pid = IOS_FIRST_WORKER_PID; pid < IOS_PID_SLOTS; pid++)
             if (pidSlotAvailable(pid)) return claimPidSlot(pid, true);
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         errno = EAGAIN;
         return -1;
     }
@@ -351,7 +385,7 @@ static pid_t ios_nextAvailablePid(bool worker) {
             last_allocated_pid = candidate;
             if (pidSlotAvailable(candidate)) return claimPidSlot(candidate, false);
         }
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         // Keep pid_mtx released so ending commands can free their slots.
         int cancellation;
         pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
@@ -370,16 +404,38 @@ void ios_storeWorkerThread(pid_t pid, pthread_t thread) {
     if (!thread) notify_thread_completion();
 }
 
+// Commands can finish out of order. Unlink a retiring slot before publishing
+// completion so a later exit cannot restore a dead or recycled PID. The
+// launcher may already hold pid_mtx while it waits for this command to exit.
+static void ios_restoreParentPid(pid_t pid) {
+    if (pid <= 0 || pid >= IOS_FIRST_WORKER_PID) return;
+    pthread_mutex_lock(&cleanup_mutex);
+    pid_t head = current_pid;
+    if (head == pid) {
+        current_pid = previousPid[pid];
+    } else {
+        for (pid_t p = head; p != 0; p = previousPid[p]) {
+            if (previousPid[p] == pid) {
+                previousPid[p] = previousPid[pid];
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&cleanup_mutex);
+}
+
 void ios_storeThreadIdForPid(pid_t pid, pthread_t thread) {
     // To avoid issues when a command starts a command without forking,
     // we only store thread IDs for the first thread of the "process".
     // fprintf(stderr, "Unlocking pid %d, storing thread %x current value: %x\n", pid, thread,  thread_ids[pid]);
     if (thread_ids[pid] == -1) {
+        // A rejected launch has no command thread to restore its parent PID.
+        if (!thread && pid > 0 && pid < IOS_FIRST_WORKER_PID) ios_restoreParentPid(pid);
         thread_ids[pid] = thread;
         if (pid > 0 && pid < IOS_FIRST_WORKER_PID) atomic_store(&ordinaryReservationOwner, NULL);
         if (!thread) notify_thread_completion();
     }
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
 }
 
 pid_t ios_callerReservedPid(void) {
@@ -388,6 +444,19 @@ pid_t ios_callerReservedPid(void) {
     if (!owner || !pthread_equal(owner, pthread_self())) return -1;
     return current_pid > 0 && current_pid < IOS_FIRST_WORKER_PID && thread_ids[current_pid] == (pthread_t)-1
         ? current_pid : -1;
+}
+
+// A failed launch still owns its reserved slot until diagnostics and
+// cleanup finish. Drop the admission lock now so cleanup can proceed.
+__attribute__((visibility("hidden")))
+pid_t ios_releaseFailedReservation(void) {
+    pid_t pid = ios_callerReservedPid();
+    if (pid < 0) return -1;
+    ios_storePidStatus(pid, 126);
+    ios_restoreParentPid(pid);
+    atomic_store(&ordinaryReservationOwner, NULL);
+    ios_unlockPid();
+    return pid;
 }
 
 inline void ios_storeThreadId(pthread_t thread) {
@@ -650,54 +719,37 @@ char** environmentVariables(pid_t pid) {
 }
 
 extern int chdir_nolock(const char* path); // defined in ios_system.m
-// A command that ends hands the current pid back to its parent only if it still is the current
-// one. Another thread may have forked a new pid in the meantime (several threads starting commands
-// at once); an unconditional write would point current_pid at the wrong slot, and ios_storeThreadId
-// would then leave the new command's slot at -1 forever, so that ios_waitpid never returns.
-static inline void ios_restoreParentPid(pid_t pid) {
-    __sync_bool_compare_and_swap(&current_pid, pid, previousPid[pid]);
+// Keep the PID occupied while the command withdraws its session handles.
+__attribute__((visibility("hidden")))
+pid_t ios_restoreCommandThread(pthread_t thread, bool background) {
+    if (!thread) return -1;
+    for (pid_t pid = 0; pid < IOS_FIRST_WORKER_PID; pid++) {
+        if (thread_ids[pid] != thread) continue;
+        if (!background) chdir_nolock(previousDirectory[pid]);
+        ios_restoreParentPid(pid);
+        return pid;
+    }
+    return -1;
+}
+
+__attribute__((visibility("hidden")))
+void ios_completeCommandThread(pid_t pid, pthread_t thread) {
+    if (pid >= 0 && atomic_compare_exchange_strong(&thread_ids[pid], &thread, NULL))
+        notify_thread_completion();
 }
 
 void ios_releaseThread(pthread_t thread) {
-    if (thread == NULL) {
-        return;
-    }
-    // TODO: this is inefficient. Replace with NSMutableArray?
-    for (int p = 0; p < IOS_FIRST_WORKER_PID; p++) {
-        if (thread_ids[p] == thread) {
-            // fprintf(stderr, "Found Id %d\n", p);
-            // Don't reset the environment; sometimes, commands try to change the environment while it is being erased.
-            // resetEnvironment(p);
-            // fprintf(stderr, "Reset current directory to %s because process %d terminates\n", previousDirectory[p], p);
-            // Restore cwd before publishing completion to ios_waitpid callers.
-            chdir_nolock(previousDirectory[p]);
-            ios_restoreParentPid(p);
-            thread_ids[p] = NULL;
-            notify_thread_completion();
-            return;
-        }
-    }
-    // fprintf(stderr, "Not found\n");
+    ios_completeCommandThread(ios_restoreCommandThread(thread, false), thread);
 }
 
 void ios_releaseBackgroundThread(pthread_t thread) {
-    // Same as ios_releaseThread, but do not reset the directory.
-    for (int p = 0; p < IOS_FIRST_WORKER_PID; p++) {
-        if (thread_ids[p] == thread) {
-            // fprintf(stderr, "Found Id %d\n", p);
-            ios_restoreParentPid(p);
-            thread_ids[p] = NULL;
-            notify_thread_completion();
-            return;
-        }
-    }
-    // fprintf(stderr, "Not found\n");
+    ios_completeCommandThread(ios_restoreCommandThread(thread, true), thread);
 }
 
 void ios_releaseBackgroundThreadId(pid_t pid) {
     if (pid < 0 || pid >= IOS_FIRST_WORKER_PID) return;
     if (thread_ids[pid] != 0) {
-        current_pid = previousPid[pid];
+        ios_restoreParentPid(pid);
         thread_ids[pid] = 0;
         notify_thread_completion();
     }

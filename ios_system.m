@@ -115,7 +115,8 @@ typedef struct _sessionParameters {
     char localMiniRoot[MAXPATHLEN];
     pthread_t current_command_root_thread; // thread ID of first command
     _Atomic int foregroundPid; // The foreground command published by Dash.
-    pthread_t lastThreadId; // thread ID of last command.
+    _Atomic(pthread_t) lastThreadId; // thread ID of last command.
+    bool lastThreadClaimed; // protected by auxiliaryMutex
     _Atomic(pthread_t) mainThreadId; // thread ID of parent command, if any (e.g. vim, which starts "sh -c cd dir && flake8 file")
     FILE* stdin;
     FILE* stdout;
@@ -141,6 +142,7 @@ static void initSessionParameters(sessionParameters* sp) {
     sp->current_command_root_thread = 0;
     atomic_init(&sp->foregroundPid, 0);
     sp->lastThreadId = 0;
+    sp->lastThreadClaimed = false;
     sp->mainThreadId = 0;
     NSString* currentDirectory = [NSFileManager.defaultManager currentDirectoryPath];
     strcpy(sp->currentDir, [currentDirectory UTF8String]);
@@ -245,6 +247,51 @@ static const int MaxDashCommands = 6; // const so we can allocate an array
 int numDashCommands = MaxDashCommands; // Apps can overwrite this
 static bool dashIsRunning[MaxDashCommands];
 static int currentDashCommand = 0;
+static pthread_mutex_t dashMutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Each Dash framework owns one parser stack. A shell entered by exec must
+// reserve its copy too, before a nested script can start another interpreter.
+static dispatch_group_t dashAvailable;
+
+static int reserveDashInterpreter(bool wait) {
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC);
+    pthread_mutex_lock(&dashMutex);
+    int limit = MIN(numDashCommands, MaxDashCommands);
+    while (limit > 0) {
+        for (int i = 0; i < limit; i++) {
+            int slot = (currentDashCommand + i) % limit;
+            if (dashIsRunning[slot]) continue;
+            dashIsRunning[slot] = true;
+            currentDashCommand = (slot + 1) % limit;
+            pthread_mutex_unlock(&dashMutex);
+            return slot;
+        }
+        if (!wait) break;
+        // A pending ios_fork still owns the PID lock. Wait for a release
+        // without adding a pthread cancellation point before thread startup.
+        if (!dashAvailable) {
+            dashAvailable = dispatch_group_create();
+            dispatch_group_enter(dashAvailable);
+        }
+        dispatch_group_t available = dashAvailable;
+        pthread_mutex_unlock(&dashMutex);
+        if (dispatch_group_wait(available, deadline)) return -1;
+        pthread_mutex_lock(&dashMutex);
+    }
+    pthread_mutex_unlock(&dashMutex);
+    return -1;
+}
+
+static void releaseDashInterpreter(int slot) {
+    pthread_mutex_lock(&dashMutex);
+    dashIsRunning[slot] = false;
+    if (dashAvailable) {
+        dispatch_group_leave(dashAvailable);
+        dashAvailable = nil;
+    }
+    pthread_mutex_unlock(&dashMutex);
+}
+
 // multiple ssh (limit to 2):
 static const int MaxSshCommands = 2; // const so we can allocate an array
 int numSshCommands = MaxSshCommands; // Apps can overwrite this
@@ -335,6 +382,10 @@ NSString *ios_getLogicalPWD(const void* sessionId) {
 #undef getenv
 static bool signalForegroundWindowChange(sessionParameters *session);
 
+// An auxiliary can finish before pthread_create returns. Serialize publication
+// with its cleanup and signal delivery, never with the join.
+static pthread_mutex_t auxiliaryMutex = PTHREAD_MUTEX_INITIALIZER;
+
 void ios_setWindowSize(int width, int height, const void* sessionId) {
     // You can set the window size for a session that is not currently running (e.g. because "sh_session" is running).
     // So we set it without calling ios_switchSession:
@@ -356,9 +407,13 @@ void ios_setWindowSize(int width, int height, const void* sessionId) {
     if (resizedSession->current_command_root_thread != NULL) {
         pthread_kill(resizedSession->current_command_root_thread, SIGWINCH);
     }
-    if (resizedSession->lastThreadId != NULL) {
-        pthread_kill(resizedSession->lastThreadId, SIGWINCH);
+    // A snapshot alone cannot keep the auxiliary alive until pthread_kill.
+    pthread_mutex_lock(&auxiliaryMutex);
+    pthread_t lastThread = resizedSession->lastThreadId;
+    if (lastThread != NULL) {
+        pthread_kill(lastThread, SIGWINCH);
     }
+    pthread_mutex_unlock(&auxiliaryMutex);
     pthread_t mainThread = resizedSession->mainThreadId; // one load: cleanup_function can clear it in between
     if (mainThread != NULL) {
         pthread_kill(mainThread, SIGWINCH);
@@ -448,6 +503,7 @@ typedef struct _functionParameters {
     int  numInterpreter;
     int webAssemblyOrder;
     bool storeRootThread;
+    bool dashInterpreter;
     sessionParameters* session;
     struct sigaction savedSignalActions[NSIG];
     bool savedSignalActionsValid[NSIG];
@@ -494,7 +550,7 @@ extern void ios_waitForThreadCompletion(pid_t pid);
 // pid of the command running on this thread, so exit() can record its status too.
 static __thread pid_t commandPid = -1;
 static __thread functionParameters *runningCommand;
-static void freeWorkerExec(struct workerExec *);
+static int freeWorkerExec(struct workerExec *);
 static int runWorkerExec(functionParameters *);
 
 bool ios_is_registered_worker_root(void) {
@@ -617,6 +673,8 @@ static bool signalForegroundWindowChange(sessionParameters *session) {
 }
 
 extern pthread_mutex_t pid_mtx;
+extern bool ios_lockExecPid(pid_t pid);
+extern void ios_unlockPid(void);
 extern void ios_cleanupBegin(void);
 extern void ios_cleanupEnd(void);
 extern void ios_cleanupWait(void);
@@ -631,7 +689,9 @@ static void clearRootThread(sessionParameters *session) {
     pthread_cond_broadcast(&rootThreadCleared);
     pthread_mutex_unlock(&rootThreadMutex);
 }
-extern void ios_releaseBackgroundThread(pthread_t thread);
+extern pid_t ios_restoreCommandThread(pthread_t thread, bool background);
+extern void ios_completeCommandThread(pid_t pid, pthread_t thread);
+extern pid_t ios_releaseFailedReservation(void);
 extern void ios_releaseBackgroundThreadId(pid_t pid);
 extern void ios_storeThreadIdForPid(pid_t pid, pthread_t thread);
 extern pid_t ios_callerReservedPid(void);
@@ -768,7 +828,18 @@ static bool ownedCommandCancelled(functionParameters *parameters) {
 static void *run_function(void *parameters);
 static void cleanup_function(void *parameters);
 
-static int createOwnedCommand(volatile pthread_t *thread, functionParameters *parameters) {
+// The caller publishes completion once it has finished using the streams.
+static pid_t failOwnedCommand(functionParameters *parameters, int error) {
+    pid_t pid = ios_releaseFailedReservation();
+    sessionParameters *session = parameters->session;
+    fprintf(parameters->stderr, "Cannot start native command: %s\n", strerror(error));
+    parameters->argv_ref = parameters->argv;
+    cleanup_function(parameters);
+    session->global_errno = 126;
+    return pid;
+}
+
+static int createOwnedCommand(volatile pthread_t *thread, functionParameters *parameters, bool auxiliary) {
     prepareOwnedCommand(parameters);
     // Experimental: increase the thread stack size for wasm3
     pthread_attr_t thread_attr;
@@ -777,19 +848,18 @@ static int createOwnedCommand(volatile pthread_t *thread, functionParameters *pa
     if (strcmp(parameters->argv[0], "wasm3") == 0) {
         pthread_attr_setstacksize(&thread_attr , 1024 * 1024);
     }
+    if (auxiliary) pthread_mutex_lock(&auxiliaryMutex);
     int error = pthread_create((pthread_t *)thread, &thread_attr, run_function, parameters);
-    if (error) {
-        ios_storePidStatus(ios_currentPid(), 126);
-        // Release the allocated synthetic PID before cleanup waits on pid_mtx.
-        ios_storeThreadId(0);
-        sessionParameters *session = parameters->session;
-        int cancellation;
-        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
-        fprintf(parameters->stderr, "Cannot start native command: %s\n", strerror(error));
-        parameters->argv_ref = parameters->argv;
-        cleanup_function(parameters);
-        session->global_errno = 126;
-        pthread_setcancelstate(cancellation, NULL);
+    if (auxiliary) {
+        if (!error) {
+            if (!currentSession->lastThreadId) {
+                currentSession->lastThreadId = *thread;
+                currentSession->lastThreadClaimed = false;
+            } else {
+                pthread_detach(*thread);
+            }
+        }
+        pthread_mutex_unlock(&auxiliaryMutex);
     }
     return error;
 }
@@ -810,8 +880,10 @@ void ashell_wait_owned_streams(void *registration) {
 
 void ashell_unregister_owned_streams(void **registration) {
     if (!registration || !*registration) return;
-    ashell_wait_owned_streams(*registration);
+    ownedStreams *registrationEntry = *registration;
     pthread_mutex_lock(&ownedStreamsMutex);
+    pthread_cleanup_push(unlockOwnedStreams, &ownedStreamsMutex);
+    while (registrationEntry->active) pthread_cond_wait(&registrationEntry->idle, &ownedStreamsMutex);
     ownedStreams **entry = &registeredStreams;
     while (*entry && *entry != *registration) entry = &(*entry)->next;
     if (*entry) {
@@ -820,7 +892,7 @@ void ashell_unregister_owned_streams(void **registration) {
         pthread_cond_destroy(&removed->idle);
         free(removed);
     }
-    pthread_mutex_unlock(&ownedStreamsMutex);
+    pthread_cleanup_pop(1);
     *registration = NULL;
 }
 
@@ -911,6 +983,24 @@ static void closeCommandImage(void *handle) {
         handle != RTLD_DEFAULT && handle != RTLD_NEXT) dlclose(handle);
 }
 
+static void finishCommandImage(functionParameters *p, pthread_t current_thread) {
+    pthread_mutex_lock(&commandSignalMutex);
+    bool sharedImageIsRunning = false;
+    bool restoredWindowSignal = detachCommandImage(p, &sharedImageIsRunning);
+    // Reset SIGWINCH when the root/main thread ends, unless a shared command or restored host handler still owns it.
+    // Do this before another command can join this image and install its handler.
+    // A refused launch runs cleanup on the caller, which still owns its handler.
+    if (p->commandStarted && !restoredWindowSignal && !sharedImageIsRunning &&
+        (currentSession->current_command_root_thread == current_thread || currentSession->mainThreadId == current_thread)) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_DFL;
+        sigaction(SIGWINCH, &sa, NULL);
+    }
+    pthread_mutex_unlock(&commandSignalMutex);
+    closeCommandImage(p->dlHandle);
+}
+
 static void cleanup_function(void* parameters) {
     // This function is called when pthread_exit() or ios_kill() is called
     pthread_t current_thread = pthread_self();
@@ -932,7 +1022,7 @@ static void cleanup_function(void* parameters) {
     p->ownedRunning = false;
     pthread_mutex_unlock(&ownedStreamsMutex);
     bool backgroundCommand = p->backgroundCommand;
-    char* commandName = p->registeredRootImage ?: p->argv[0];
+    char* commandName = p->dashInterpreter ? "dash" : (p->registeredRootImage ?: p->argv[0]);
     char* currentSessionCommandName = NULL;
     bool toNonInteractive = false;
     
@@ -966,12 +1056,14 @@ static void cleanup_function(void* parameters) {
         }
         currentSession->activePager = FALSE;
     }
-    runningCommand = NULL;
+    // A refused child is cleaned up on its parent's still-active command thread.
+    if (runningCommand == p) runningCommand = NULL;
+    int replacementSlot = -1;
     if (p->replacement) {
         thread_stdin = p->stdin;
         thread_stdout = p->stdout;
         thread_stderr = p->stderr;
-        freeWorkerExec(p->replacement);
+        replacementSlot = freeWorkerExec(p->replacement);
     }
     if (p->commandStarted) {
         fcntl(fileno(thread_stdin), F_SETNOSIGPIPE);
@@ -998,8 +1090,16 @@ static void cleanup_function(void* parameters) {
     // Some programs stop waiting as soon as stdout/stderr close (which makes sense)
     // This fclose does close the fileno, but I find it re-opened later.
     ios_cleanupBegin();
+    // A launcher waiting for the last Dash slot can own pid_mtx.
+    // Retire the parser and its handlers before crossing that barrier.
+    bool ownsDash = p->dashInterpreter || replacementSlot >= 0;
+    if (ownsDash) {
+        finishCommandImage(p, current_thread);
+        if (p->dashInterpreter) releaseDashInterpreter(p->numInterpreter);
+        if (replacementSlot >= 0) releaseDashInterpreter(replacementSlot);
+    }
     pthread_mutex_lock(&pid_mtx); // Someone else may have the lock, so we wait.
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
     if (!p->registeredRootImage && mustCloseStderr && !callerOwnsStream(p->stderr)) {
         ios_log("Closing stderr (mustCloseStderr): %d \n", fileno(p->stderr));
         int res = fclose(p->stderr);
@@ -1083,9 +1183,6 @@ static void cleanup_function(void* parameters) {
     } else if ([TeXcommands containsObject: commandNameString]) {
         ios_log("Ending a TeX command: %d", p->numInterpreter);
         TeXIsRunning[p->numInterpreter] = false;
-    } else if (strcmp(commandName, "dash") == 0) {
-        ios_log("Ending a dash command: %d", p->numInterpreter);
-        dashIsRunning[p->numInterpreter] = false;
     } else if ((strcmp(commandName, "ssh") == 0)) {
         ios_log("Ending a ssh command: %d", p->numInterpreter);
         sshIsRunning[p->numInterpreter] = false;
@@ -1106,41 +1203,16 @@ static void cleanup_function(void* parameters) {
     // if (strcmp(currentSession->commandName, commandName) == 0) {
     //     currentSession->commandName[0] = 0;
     // }
-    bool isLastThread = p->commandStarted && (currentSession->lastThreadId == current_thread);
     for (int i = 0; i < p->argc; i++) free(p->argv_ref[i]);
     if (p->argv_ref != p->argv) free(p->argv_ref);
     free(p->argv);
-    pthread_mutex_lock(&commandSignalMutex);
-    bool sharedImageIsRunning = false;
-    bool restoredWindowSignal = detachCommandImage(p, &sharedImageIsRunning);
-    // Reset SIGWINCH when the root/main thread ends, unless a shared command or restored host handler still owns it.
-    // Do this before another command can join this image and install its handler.
-    if (!restoredWindowSignal && !sharedImageIsRunning &&
-        (currentSession->current_command_root_thread == current_thread || currentSession->mainThreadId == current_thread)) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_handler = SIG_DFL;
-        sigaction(SIGWINCH, &sa, NULL);
-    }
-    pthread_mutex_unlock(&commandSignalMutex);
-    closeCommandImage(p->dlHandle);
+    if (!ownsDash) finishCommandImage(p, current_thread);
     // Keep parameters alive while the cancellation list still references them.
-    if (isLastThread) {
-        ios_log("Terminating lastthread of currentSession %p lastThreadId %p pid: %d\n", current_thread, currentSession->lastThreadId, ios_currentPid());
-        currentSession->lastThreadId = 0;
-    } else {
-        ios_log("Current thread %p lastthread %p pid: %d\n", pthread_self(), currentSession->lastThreadId, ios_currentPid());
-    }
     if (p->restorePaneInput) ios_stopInteractive();
-    if (p->commandStarted && backgroundCommand) {
-        // If it's a background command, call ios_releaseBackgroundThread:
-        // NSLog(@"Releasing a backgroundCommand\n");
-        ios_releaseBackgroundThread(current_thread);
-    } else if (p->commandStarted) {
-        if (toNonInteractive) {
-            ios_stopInteractive();
-        }
-        ios_releaseThread(current_thread);
+    pid_t retiring = -1;
+    if (p->commandStarted) {
+        if (!backgroundCommand && toNonInteractive) ios_stopInteractive();
+        retiring = ios_restoreCommandThread(current_thread, backgroundCommand);
     }
     if (p->commandStarted && currentSession->current_command_root_thread == current_thread) {
         clearRootThread(currentSession);
@@ -1149,8 +1221,23 @@ static void cleanup_function(void* parameters) {
         pthread_t expectedMain = current_thread;
         atomic_compare_exchange_strong(&currentSession->mainThreadId, &expectedMain, (pthread_t)0);
     }
-    ios_cleanupEnd();
+    // A caller can skip the join and release its context once the handle is gone.
+    // The public lifecycle has no synchronization point inside this diagnostic.
     ios_log("returning from cleanup_function, session: %{public}s\n", (char*)currentSession->context);
+    // Keep the thread available to a synchronous join until cwd and PID
+    // restoration are complete, even if the primary command exits first.
+    if (p->commandStarted && !p->storeMainThread && !p->asyncSpawn) {
+        pthread_mutex_lock(&auxiliaryMutex);
+        if (currentSession->lastThreadId == current_thread) {
+            // If no synchronous caller took ownership, no join will follow.
+            if (!currentSession->lastThreadClaimed) pthread_detach(current_thread);
+            currentSession->lastThreadId = NULL;
+        }
+        pthread_mutex_unlock(&auxiliaryMutex);
+    }
+    // A caller can close the session as soon as waitpid reports completion.
+    ios_completeCommandThread(retiring, current_thread);
+    ios_cleanupEnd();
     leaveOwnedCommand(p);
     free(p->registeredRootImage);
     free(parameters);
@@ -2139,10 +2226,9 @@ static void* run_function(void* parameters) {
     p->commandStarted = true;
     commandPid = p->pid;
     currentOwnedStreams = p->ownedStreams;
-    ios_log("Storing thread_id: %p pid: %d isPipeOut: %x isPipeErr: %x stdin %d stdout %d stderr %d command= %{public}.*s%s\n", pthread_self(), ios_currentPid(), p->isPipeOut, p->isPipeErr,
-          (p->stdin == nil) ? -1 : fileno(p->stdin),
-          (p->stdout == nil) ? -1 : fileno(p->stdout),
-          (p->stderr == nil) ? -1 : fileno(p->stderr), COMMAND_LOG_ARGS(p->argv[0]));
+    // fileno() locks the stream. A reader can hold it until this producer starts.
+    ios_log("Storing thread_id: %p pid: %d isPipeIn: %x isPipeOut: %x isPipeErr: %x command= %{public}.*s%s\n",
+            pthread_self(), ios_currentPid(), p->isPipeIn, p->isPipeOut, p->isPipeErr, COMMAND_LOG_ARGS(p->argv[0]));
     // Read the pane flags before releasing the PID reservation. A sibling can
     // start replacing the global environment as soon as its fork returns.
     bool paneInput = !p->registeredRootImage && p->argc > 1 &&
@@ -2170,7 +2256,7 @@ static void* run_function(void* parameters) {
     thread_stderr = p->stderr;
     thread_context = p->context;
     currentSession = p->session;
-    const char *commandName = p->registeredRootImage ?: p->argv[0];
+    const char *commandName = p->dashInterpreter ? "dash" : (p->registeredRootImage ?: p->argv[0]);
     if ((strcmp(commandName, "less") == 0) || (strcmp(commandName, "more") == 0)) {
         if (currentSession != nil) currentSession->activePager = TRUE;
     }
@@ -2750,7 +2836,7 @@ int ios_fchdir(const int fd) {
     ios_cleanupWait(); // Don't chdir while a command is ending.
     pthread_mutex_lock(&pid_mtx);
     int result = changeDirectoryByDescriptor(fd);
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
     return result;
 }
 
@@ -2826,20 +2912,20 @@ int chdir(const char* path) {
     if (![NSFileManager.defaultManager fileExistsAtPath:newDir isDirectory:&isDir]) {
         errno = ENOENT; // No such file or directory
         // NSLog(@"Unlocking for thread %x in chdir (no such directory)\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         return -1;
     }
     if (!isDir) {
         errno = ENOTDIR; // Not a directory
         // NSLog(@"Unlocking for thread %x in chdir (not a directory)\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         return -1;
     }
     if (![NSFileManager.defaultManager isReadableFileAtPath:newDir] ||
         ![NSFileManager.defaultManager changeCurrentDirectoryPath:newDir]) {
         errno = EACCES; // Permission denied
         // NSLog(@"Unlocking for thread %x in chdir (not readable)\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         return -1;
     }
     
@@ -2854,7 +2940,7 @@ int chdir(const char* path) {
             strcpy(currentSession->currentDir, [resultDir UTF8String]);
         }
         // NSLog(@"Unlocking for thread %x in chdir (allowed)\n", pthread_self());
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         errno = 0;
         return 0;
     }
@@ -2873,7 +2959,7 @@ int chdir(const char* path) {
         [NSFileManager.defaultManager changeCurrentDirectoryPath:[NSString stringWithCString:currentSession->currentDir encoding:NSUTF8StringEncoding]];
     }
     // NSLog(@"Unlocking for thread %lx in chdir (not allowed)\n", (unsigned long)pthread_self());
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
     return -1;
 }
 
@@ -3603,15 +3689,27 @@ int sh_main(int argc, char** argv) {
 }
 
 
+static int dispatchCommand(const char *inputCmd, char *const shellArgv[]);
+
 int ios_execv(const char *path, char* const argv[]) {
-    // path and argv[0] are the same (not in theory, but in practice, since Python wrote the command)
-    // start "child" with the child streams:
-    char* cmd = concatenateArgv(argv);
+    // Autoconf invokes the bundled sh placeholder by its absolute path.
+    // Reconstructing a command line would parse its multiline script twice.
+    if (path && path[0] == '/' && !strcmp(strrchr(path, '/'), "/sh")) {
+        NSString *bundled = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"bin/sh"];
+        struct stat info;
+        if (bundled && !strcmp(path, bundled.fileSystemRepresentation) &&
+            !lstat(path, &info) && S_ISREG(info.st_mode) && info.st_size == 0)
+            path = "/bin/sh";
+    }
+    // Shell options, the command string and script arguments are already split.
+    // Other callers also use this API for a whole command line in argv[0].
+    bool shell = path && (!strcmp(path, "sh") || !strcmp(path, "/bin/sh") || !strcmp(path, "dash"));
+    char *command = shell ? NULL : concatenateArgv(argv);
     spawnedChild = true;
-    int returnValue = ios_system(cmd);
+    int status = shell ? dispatchCommand(path, argv) : ios_system(command);
     spawnedChild = false;
-    free(cmd);
-    return returnValue;
+    free(command);
+    return status;
 }
 
 // Same as ios_execv, but returns as soon as the child is started; wait with ios_waitpid(pid)
@@ -3740,6 +3838,16 @@ int ios_dup2(int fd1, int fd2)
             return -1;
     }
     return fd2;
+}
+
+// A command substitution can run while Dash is still expanding a pipeline
+// stage. Move its pending redirects aside without touching the active streams.
+void ios_exchangeChildStreams(FILE *streams[3]) {
+    FILE *pending[] = {child_stdin, child_stdout, child_stderr};
+    child_stdin = streams[0];
+    child_stdout = streams[1];
+    child_stderr = streams[2];
+    memcpy(streams, pending, sizeof(pending));
 }
 
 /* Normally, a command that wants to send output to different streams calls dup2, then fork and exec.
@@ -4510,15 +4618,17 @@ static int resolveRegisteredWorkerImage(const char *image, int (**entrypoint)(in
 typedef struct workerExec {
     int (*entry)(int, char **);
     void *handle;
+    int dashSlot;
     int argc, envc, directory;
     char *image, **argv, **original, **env;
     FILE *streams[3];
     void *registration;
-    bool dispatched, forwardToHost, mergedOutput, paneInput;
+    bool dispatched, reusesDashSlot, forwardToHost, mergedOutput, paneInput;
 } workerExec;
 
-static void freeWorkerExec(workerExec *next) {
-    if (!next) return;
+// A dispatched replacement transfers its image to the root. The caller
+// releases its parser slot only when the corresponding image has closed.
+static int freeWorkerExec(workerExec *next) {
     ashell_unregister_owned_streams(&next->registration);
     for (int i = 0; i < 3; i++) {
         FILE *stream = next->streams[i];
@@ -4535,6 +4645,7 @@ static void freeWorkerExec(workerExec *next) {
     }
     if (next->directory >= 0) close(next->directory);
     if (next->handle) dlclose(next->handle);
+    int slot = next->dashSlot;
     for (int i = 0; i < next->argc; i++) free(next->original[i]);
     for (int i = 0; i < next->envc; i++) free(next->env[i]);
     free(next->env);
@@ -4542,6 +4653,7 @@ static void freeWorkerExec(workerExec *next) {
     free(next->argv);
     free(next->image);
     free(next);
+    return slot;
 }
 
 static int copyExecVector(char *const input[], char ***output, int *count) {
@@ -4562,7 +4674,7 @@ static int copyExecVector(char *const input[], char ***output, int *count) {
 
 // Only the packaged catalog may introduce a framework at exec. The mutable
 // registry can disable or replace a command but cannot supply a loader path.
-static int loadWorkerReplacement(const char *image, workerExec *next) {
+static int loadWorkerReplacement(const char *image, workerExec *next, int currentDashSlot) {
     NSString *key = @(image);
     NSURL *url = [NSBundle.mainBundle URLForResource:@"commandDictionary" withExtension:@"plist"];
     if (!url) return ENOTSUP;
@@ -4578,6 +4690,21 @@ static int loadWorkerReplacement(const char *image, workerExec *next) {
     NSString *installName = [@"@rpath/" stringByAppendingString:relative];
     // The app catalog omits @rpath/. Never resolve a framework against the guest cwd.
     if (![library isEqualToString:installName] && ![library isEqualToString:relative]) return ENOTSUP;
+    if ([name isEqualToString:@"dash"]) {
+        // A Dash-to-Dash exec enters the replacement only after the current
+        // parser returns, then keeps using the same reservation.
+        int slot = currentDashSlot;
+        next->reusesDashSlot = slot >= 0;
+        if (slot < 0) {
+            slot = reserveDashInterpreter(false);
+            if (slot < 0) return EBUSY;
+            next->dashSlot = slot;
+        }
+        if (slot > 0) {
+            NSString *copy = [NSString stringWithFormat:@"dash%c", 'A' + slot - 1];
+            installName = [NSString stringWithFormat:@"@rpath/%@.framework/%@", copy, copy];
+        }
+    }
     next->handle = dlopen(installName.UTF8String, RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
     if (!next->handle) return ENOEXEC;
     next->entry = dlsym(next->handle, symbol.UTF8String);
@@ -4590,6 +4717,10 @@ static int stageCommandExec(const char *image, char *const argv[], char *const e
     if (!root || commandPid != root->pid) return ESRCH;
     if (root->replacement) return EBUSY;
     if (!argv || !argv[0] || !envp || !streams) return EINVAL;
+    if (commandList == nil) initializeCommandList();
+    // Stock spawn resolves /bin/sh through the sh placeholder. This typed
+    // replacement needs the POSIX interpreter with the original argv.
+    if (image && strcmp(image, "sh") == 0 && commandList[@"dash"]) image = "dash";
     int (*entry)(int, char **) = NULL;
     void *handle;
     int error = resolveRegisteredWorkerImage(image, &entry, &handle);
@@ -4606,6 +4737,7 @@ static int stageCommandExec(const char *image, char *const argv[], char *const e
     for (int i = 0; i < 3; i++) if (fcntl(streams[i], F_GETFD) < 0) return errno;
     workerExec *next = calloc(1, sizeof(*next));
     if (!next) return ENOMEM;
+    next->dashSlot = -1;
     next->entry = entry;
     // A shell can omit ASHELL_WORKER_PID from its environment. The registered
     // root identifies the worker here. Use its policy before replacing the
@@ -4639,10 +4771,13 @@ static int stageCommandExec(const char *image, char *const argv[], char *const e
         // Framework initializers run synchronously inside dlopen. Reserve the
         // slot before they can attempt a second exec on this root.
         root->replacement = next;
-        if (!entry) error = loadWorkerReplacement(image, next);
+        if (!entry) error = loadWorkerReplacement(image, next, root->dashInterpreter ? root->numInterpreter : -1);
         if (error) root->replacement = NULL;
     }
-    if (error) freeWorkerExec(next);
+    if (error) {
+        int slot = freeWorkerExec(next);
+        if (slot >= 0) releaseDashInterpreter(slot);
+    }
     return error;
 }
 
@@ -4662,20 +4797,20 @@ int ios_stage_command_exec(const char *image, char *const argv[], char *const en
 extern void ios_adoptExecEnvironment(pid_t pid, char **variables, int count);
 static int runWorkerExec(functionParameters *root) {
     workerExec *next = root->replacement;
-    // A pipeline sibling can claim the current PID after staging. Check it
-    // under the same lock as the directory and environment handoff.
-    ios_cleanupWait();
-    pthread_mutex_lock(&pid_mtx);
+    // Stop waiting if a successor reserves a PID and needs this Dash slot.
+    if (!ios_lockExecPid(root->pid)) return 126;
     if (ios_currentPid() != root->pid || changeDirectoryByDescriptor(next->directory)) {
-        pthread_mutex_unlock(&pid_mtx);
+        ios_unlockPid();
         return 126;
     }
     ios_adoptExecEnvironment(root->pid, next->env, next->envc);
     next->env = NULL;
     next->envc = 0;
-    pthread_mutex_unlock(&pid_mtx);
+    ios_unlockPid();
     // The interpreter has returned. Restore its handlers before releasing
     // its framework, even when the new entry lives in MAIN or SELF.
+    int cancellation;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
     void *previous = root->dlHandle;
     pthread_mutex_lock(&commandSignalMutex);
     detachCommandImage(root, NULL);
@@ -4685,6 +4820,12 @@ static int runWorkerExec(functionParameters *root) {
     attachCommandImage(root);
     pthread_mutex_unlock(&commandSignalMutex);
     closeCommandImage(previous);
+    // The new image can launch Dash. Retire the old slot before entering it.
+    if (root->dashInterpreter && !next->reusesDashSlot) {
+        root->dashInterpreter = false;
+        releaseDashInterpreter(root->numInterpreter);
+    }
+    pthread_setcancelstate(cancellation, NULL);
     if (root->registeredRootImage) strlcpy(currentSession->commandName[0], next->image, NAME_MAX);
     thread_stdin = next->streams[0];
     thread_stdout = next->streams[1];
@@ -4758,8 +4899,16 @@ int ios_start_registered_worker_root(const char *image, char *const argv[]) {
     strlcpy(currentSession->commandName[0], image, NAME_MAX);
     currentSession->numCommand = 1;
     volatile pthread_t thread = NULL;
-    error = createOwnedCommand(&thread, params);
-    if (!error) pthread_detach(thread);
+    error = createOwnedCommand(&thread, params, false);
+    if (!error) {
+        pthread_detach(thread);
+    } else {
+        int cancellation;
+        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancellation);
+        pid_t failed = failOwnedCommand(params, error);
+        ios_completeCommandThread(failed, (pthread_t)-1);
+        pthread_setcancelstate(cancellation, NULL);
+    }
     return error;
 
 reject:
@@ -4774,9 +4923,102 @@ reject:
     return error;
 }
 
-int ios_system(const char* inputCmd) {
+int ios_system(const char *inputCmd) {
+    return dispatchCommand(inputCmd, NULL);
+}
+
+// A cancelled pthread_join leaves the target joinable. The child still owns
+// its command and streams, but no caller remains to reap it or reset the session.
+struct commandJoin {
+    pthread_t thread;
+    char *shellName, *originalCommand;
+};
+
+static void abandonCommandJoin(void *context) {
+    struct commandJoin *join = context;
+    // The join may already have advanced to the published auxiliary. Keep
+    // detach outside signal delivery, just as on normal command completion.
+    pthread_mutex_lock(&auxiliaryMutex);
+    if (currentSession->lastThreadId == join->thread)
+        currentSession->lastThreadId = NULL;
+    pthread_detach(join->thread);
+    pthread_mutex_unlock(&auxiliaryMutex);
+    currentSession->isMainThread = true;
+    free(join->shellName);
+    free(join->originalCommand);
+}
+
+static void joinCommand(pthread_t thread, int cancellation, char *shellName, char *originalCommand) {
+    struct commandJoin join = {thread, shellName, originalCommand};
+    pthread_cleanup_push(abandonCommandJoin, &join);
+    if (cancellation != -1) pthread_setcancelstate(cancellation, NULL);
+    pthread_join(thread, NULL);
+    pthread_mutex_lock(&auxiliaryMutex);
+    join.thread = currentSession->lastThreadClaimed ? NULL : currentSession->lastThreadId;
+    if (join.thread) currentSession->lastThreadClaimed = true;
+    pthread_mutex_unlock(&auxiliaryMutex);
+    if (join.thread) pthread_join(join.thread, NULL);
+    pthread_cleanup_pop(0);
+    clearRootThread(currentSession);
+}
+
+// The command may finish before the dispatching thread flushes its own
+// streams. Keep those registrations busy through the return or cancellation.
+typedef struct {
+    FILE *streams[3];
+    ownedStreams *firstOwner;
+} dispatchStreams;
+
+static bool matchesDispatchStreams(const dispatchStreams *dispatch, const ownedStreams *entry) {
+    for (int i = 0; i < 3; i++)
+        if (dispatch->streams[i] == entry->streams[0] || dispatch->streams[i] == entry->streams[1] ||
+            dispatch->streams[i] == entry->streams[2]) return true;
+    return false;
+}
+
+static void finishDispatchStreams(void *context) {
+    dispatchStreams *dispatch = context;
+    pthread_mutex_lock(&ownedStreamsMutex);
+    // New registrations are prepended, and retained entries cannot be removed.
+    // Start at the first retained entry to revisit only registrations present at dispatch.
+    for (ownedStreams *entry = dispatch->firstOwner; entry; entry = entry->next)
+        if (matchesDispatchStreams(dispatch, entry) && --entry->active == 0)
+            pthread_cond_broadcast(&entry->idle);
+    pthread_mutex_unlock(&ownedStreamsMutex);
+}
+
+static int dispatchWithStreams(const char *inputCmd, char *const shellArgv[]);
+
+static int dispatchCommand(const char *inputCmd, char *const shellArgv[]) {
+    dispatchStreams dispatch = {
+        .streams = {
+            thread_stdin ?: (currentSession ? currentSession->stdin : NULL),
+            thread_stdout ?: (currentSession ? currentSession->stdout : NULL),
+            thread_stderr ?: (currentSession ? currentSession->stderr : NULL),
+        },
+    };
+    pthread_mutex_lock(&ownedStreamsMutex);
+    for (ownedStreams *entry = registeredStreams; entry; entry = entry->next) {
+        if (matchesDispatchStreams(&dispatch, entry)) {
+            if (!dispatch.firstOwner) dispatch.firstOwner = entry;
+            entry->active++;
+        }
+    }
+    pthread_mutex_unlock(&ownedStreamsMutex);
+    if (!dispatch.firstOwner) return dispatchWithStreams(inputCmd, shellArgv);
+
+    int result;
+    pthread_cleanup_push(finishDispatchStreams, &dispatch);
+    result = dispatchWithStreams(inputCmd, shellArgv);
+    pthread_cleanup_pop(1);
+    return result;
+}
+
+static int dispatchWithStreams(const char *inputCmd, char *const shellArgv[]) {
     ios_log("command = %{public}.*s%s pid= %d\n", COMMAND_LOG_ARGS(inputCmd), ios_currentPid());
 
+    int dashCancellation = -1;
+    pid_t failedPid = -1;
     char* command;
     // The names of the files for stdin, stdout, stderr
     char* inputFileName = 0;
@@ -4812,7 +5054,9 @@ int ios_system(const char* inputCmd) {
     if (thread_stderr == 0) thread_stderr = currentSession->stderr;
     if (thread_context == 0) thread_context = currentSession->context;
 
-    char* cmd = strdup(inputCmd);
+    // A shell argv has no outer aliases, expansions, pipelines or redirects.
+    // It still consumes the pending child streams set by ios_dup2.
+    char* cmd = strdup(shellArgv ? "" : inputCmd);
     char* maxPointer = cmd + strlen(cmd);
     char* originalCommand = cmd;
     // fprintf(thread_stderr, "Command sent: %s \n", cmd); fflush(stderr);
@@ -5252,16 +5496,40 @@ int ios_system(const char* inputCmd) {
                 }
             }
         }
-        free(dontExpand);
-        //
-        // NH, TODO: this is probably the place where we separate between parsing the command (above) and execv (below)
-        // ios_execv(argv[0], argv);
+    }
+    free(dontExpand);
+    char *shellName = NULL;
+    if (shellArgv) {
+        free(argv);
+        argv = NULL;
+        int error = copyExecVector(shellArgv, &argv, &argc);
+        if (!error && argc == 0) error = EINVAL;
+        if (!error) {
+            char *path = strdup(inputCmd);
+            if (path) {
+                shellName = argv[0];
+                argv[0] = path;
+            } else {
+                error = ENOMEM;
+            }
+        }
+        if (error) {
+            for (int i = 0; i < argc; i++) free(argv[i]);
+            argc = 0;
+            currentSession->global_errno = 126;
+        }
+    }
+    if (argc != 0) {
         // Now call the actual command:
         // - is argv[0] a command that refers to a file? (either absolute path, or in $PATH)
         //   if so, does it exist, does it have +x bit set, does it have #! python or #! lua on the first line?
         //   if yes to all, call the relevant interpreter. Works for hg, for example.
         bool forwardScript = false;
-        if (argv[0][0] == '\\') {
+        bool usesShebang = false;
+        bool registryOnly = argv[0][0] == '\\';
+        const char *program = registryOnly ? argv[0] + 1 : argv[0];
+        bool systemShell = strcmp(program, "/bin/sh") == 0;
+        if (registryOnly) {
             // Just remove the \ at the beginning
             // There can be several versions of a command (e.g. ls as precompiled and ls written in Python)
             // The executable file has precedence, unless the user has specified they want the original
@@ -5298,7 +5566,8 @@ int ios_system(const char* inputCmd) {
                 NSString* test_string = @"~";
                 commandName = [commandName stringByReplacingOccurrencesOfString:test_string withString:replacement_string options:NULL range:NSMakeRange(0, 1)];
             }
-            if ([NSFileManager.defaultManager fileExistsAtPath:commandName isDirectory:&isDir]  && (!isDir)) {
+            // /bin/sh names the app's shell regardless of the host filesystem and PATH.
+            if (!systemShell && [NSFileManager.defaultManager fileExistsAtPath:commandName isDirectory:&isDir] && !isDir) {
                 // File exists, is a file.
                 struct stat sb;
                 if (stat(commandName.UTF8String, &sb) == 0) {
@@ -5311,7 +5580,7 @@ int ios_system(const char* inputCmd) {
             }
             // if commandName contains "/", then it's a path, and we don't search for it in PATH.
             cmdIsAPath = ([commandName rangeOfString:@"/"].location != NSNotFound);
-            if (!cmdIsAPath || cmdIsAFile) {
+            if (!systemShell && (!cmdIsAPath || cmdIsAFile)) {
                 // We go through the path, because that command may be a file in the path
                 // Honor the command environment, including npm's local bin directories.
                 NSString* checkingPath = [NSString stringWithCString:libc_getenv("PATH") ?: "" encoding:NSUTF8StringEncoding];
@@ -5450,6 +5719,7 @@ int ios_system(const char* inputCmd) {
                                 }
                                 unsigned long numComponents = components.count;
                                 if (numComponents > 0) {
+                                    usesShebang = true;
                                     // Only preserve the host selection for installed launchers.
                                     // A workspace script can have the same basename.
                                     const char *home = ios_getenv("HOME");
@@ -5503,7 +5773,7 @@ int ios_system(const char* inputCmd) {
                     if (cmdIsAFile) break; // else keep going through the path elements.
                 }
             }
-            if (!cmdIsReal || (cmdIsAPath && !cmdIsAFile)) {
+            if (!systemShell && (!cmdIsReal || (cmdIsAPath && !cmdIsAFile))) {
                 // argv[0] is a file that doesn't exist, or has size 0. Probably one of our commands.
                 // Replace with its name:
                 char* newName = basename(argv[0]);
@@ -5521,41 +5791,29 @@ int ios_system(const char* inputCmd) {
         // and we have inserted the name of the script at the beginning, or it is a builtin command
         int (*function)(int ac, char** av) = NULL;
         if (commandList == nil) initializeCommandList();
-        NSString* commandName = [NSString stringWithCString:argv[0] encoding:NSUTF8StringEncoding];
-        if ([commandName isEqualToString:@"sh"]) {
-            // if it's sh -c commands (or sh -c command1 || command2), we continue using our own sh_main
-            // (for continuity: keep our known bugs, rather than break things).
-            // otherwise we use dash_main:
-            bool cflag = false;
-            // Technically, "-c" should be the first argument of sh, so no need to scan through all arguments
-            // But we're being extra careful.
-            for (int i = 1; i < argc; i++) {
-                if (argv[i][0] == '-') {
-                    if (strlen(argv[i]) == 1) continue;
-                    if (strchr(argv[i], 'c') != NULL) {
-                        cflag = true;
-                        break;
-                    }
-                } else break;
-            }
-            if (!cflag) { // We need to know it's dash, not sh.
-                commandName = @"dash";
-                argv[0] = realloc(argv[0], 5);
-                strcpy(argv[0], "dash");
-            }
+        NSString* commandName = systemShell ? @"sh" : @(argv[0]);
+        if ([commandName isEqualToString:@"sh"] && commandList[@"dash"]) {
+            // sh_main ignores unknown flags and treats option operands as commands.
+            bool compatibilityCommand = !systemShell && !shellArgv && argc > 2 &&
+                (!strcmp(argv[1], "-c") || !strcmp(argv[1], "-ec")) &&
+                argv[2][0] != '-' && argv[2][0] != '+';
+            if (!compatibilityCommand) commandName = @"dash";
         }
-        //
         NSArray* commandStructure = [commandList objectForKey: commandName];
         void* handle = NULL;
         bool isDash = [commandName isEqualToString:@"dash"];
+        // The text relay uses the executable name as argv[0]. A typed shell
+        // invocation needs the caller's original name for $0 and login mode.
+        bool canRelay = !(shellName && isDash);
         // Decide once, after script and Wasm resolution but before loading a
         // framework into the worker. A worker's wasm alias uses WasmKit with
         // pane streams. The host's wasm entry uses the window's WebView.
-        if (hostWanted(argv[0], argc > 1 ? argv[1] : NULL) || (forwardScript && !workerRequired(argv[0]))) {
+        if (canRelay && (hostWanted(argv[0], argc > 1 ? argv[1] : NULL) ||
+                         (forwardScript && !workerRequired(argv[0])))) {
             params->hostCommand = [commandName isEqualToString:@"wasm"] &&
                 [commandStructure[1] isEqualToString:@"wasmkit"] ? "wasmkit" : argv[0];
             handle = RTLD_DEFAULT;
-        } else if (spawnedChild && commandStructure && ios_getenv("TMUX_PANE") &&
+        } else if (canRelay && spawnedChild && commandStructure && ios_getenv("TMUX_PANE") &&
                    ios_getenv("ASHELL_WORKER_PID") && workerWanted(argv[0]) && !workerRequired(argv[0])) {
             // Only a pane shell's exec crosses this boundary. The receiving
             // worker starts its root via ios_system, so it cannot redispatch it.
@@ -5710,43 +5968,20 @@ int ios_system(const char* inputCmd) {
                         }
                     }
                 }
-            } else if ([commandName hasPrefix: @"dash"]) {
-                // Ability to start multiple dash commands:
-                // start by increasing the number of the interpreter, until we're out.
-                int numInterpreter = 0;
-                if (currentDashCommand < numDashCommands) {
-                    numInterpreter = currentDashCommand;
-                    currentDashCommand++;
+            } else if (isDash) {
+                // Cancellation while waiting or scanning FDs would unwind
+                // the parent while it still owns the child's PID lock.
+                pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &dashCancellation);
+                int numInterpreter = reserveDashInterpreter(true);
+                if (numInterpreter < 0) {
+                    display_alert(@"Too many dash scripts", @"There are too many dash scripts running at the same time. Try closing some of them.");
+                    ios_log("%{public}@", @"Too many dash scripts running simultaneously.\n");
+                    function = &too_many_scripts;
+                    functionName = @"notAValidCommand";
+                    currentSession->global_errno = ENOENT;
                 } else {
-                    NSDate *start = [NSDate date];
-                    NSDate *now = [NSDate date];
-                    NSTimeInterval timeInterval = [now timeIntervalSinceDate:start];
-                    bool timeout = true;
-                    while (timeInterval < 1) { // keep trying for 1 second
-                        while  (numInterpreter < numDashCommands) {
-                            if (dashIsRunning[numInterpreter] == false) {
-                                timeout = false;
-                                break;
-                            }
-                            numInterpreter++;
-                        }
-                        if (!timeout) break; // need to break twice!
-                        numInterpreter = 0;
-                        now = [NSDate date];
-                        timeInterval = [now timeIntervalSinceDate:start];
-                    }
-                    if (timeout) {
-                        display_alert(@"Too many dash scripts", @"There are too many dash scripts running at the same time. Try closing some of them.");
-                        ios_log("%{public}@", @"Too many dash scripts running simultaneously.\n");
-                        function = &too_many_scripts;
-                        functionName = @"notAValidCommand";
-                        currentSession->global_errno = ENOENT;
-                        argv[0][0] = 'x'; // prevent reinitialization in cleanup_function
-                    }
-                }
-                if ((numInterpreter >= 0) && (numInterpreter < numDashCommands)) {
                     params->numInterpreter = numInterpreter;
-                    dashIsRunning[numInterpreter] = true;
+                    params->dashInterpreter = isDash;
                     ios_log("Starting a dash shell: %d", params->numInterpreter);
                     if (numInterpreter > 0) {
                         char suffix[2];
@@ -5896,16 +6131,18 @@ int ios_system(const char* inputCmd) {
             // points where we can exit from a shell function.
             // Commands call pthread_exit instead of exit
             // thread is attached, could also be un-attached
+            // A shebang supplies its own interpreter name and login mode.
+            if (params->dashInterpreter && shellName && !usesShebang) {
+                free(argv[0]);
+                argv[0] = shellName;
+                shellName = NULL;
+            }
             params->argc = argc;
             params->argv = argv;
             params->function = function;
             params->dlHandle = handle;
             params->isPipeIn = (params->stdin != thread_stdin);
             params->isPipeOut = (params->stdout != thread_stdout);
-            if (params->stdout != NULL)
-                ios_log("params->stdout: %d thread_stdout: %d \n", fileno(params->stdout), fileno(thread_stdout));
-            if (params->stdin != NULL)
-                ios_log("params->stdin: %d thread_stdin: %d \n", fileno(params->stdin), fileno(thread_stdin));
             params->isPipeErr = (params->stderr != thread_stderr) && (params->stderr != params->stdout);
             params->storeRootThread = false;
             pid_t candidate = ios_currentPid();
@@ -5916,10 +6153,12 @@ int ios_system(const char* inputCmd) {
             long rootPid = rootMarker ? strtol(rootMarker, &rootEnd, 10) : -1;
             bool workerRoot = rootMarker && rootEnd != rootMarker && *rootEnd == '\0' &&
                 rootPid >= 0 && params->pid >= 0 && rootPid == params->pid;
-            params->workerEligible = workerRequired(commandName.UTF8String)
-                ? (spawnedChild || !workerRoot)
-                : workerWanted(commandName.UTF8String) &&
-                    (spawnedChild || ios_getenv("ASHELL_WORKER_PID") == NULL);
+            if (canRelay) {
+                params->workerEligible = workerRequired(commandName.UTF8String)
+                    ? (spawnedChild || !workerRoot)
+                    : workerWanted(commandName.UTF8String) &&
+                        (spawnedChild || ios_getenv("ASHELL_WORKER_PID") == NULL);
+            }
             if (params->asyncSpawn) params->backgroundCommand = true;
             // params->session = currentSession;
             // Before starting, do we have enough file descriptors available?
@@ -5955,7 +6194,11 @@ int ios_system(const char* inputCmd) {
             ios_log("Starting command: %{public}.*s%s, currentSession->isMainThread: %d", COMMAND_LOG_ARGS(startingCommand), currentSession->isMainThread);
             if (function && [commandName isEqualToString:@"wasm"])
                 params->webAssemblyOrder = startedPreparingWebAssemblyCommand();
+            // Command cleanup can free params before createOwnedCommand returns.
+            const bool asyncSpawn = params->asyncSpawn;
+            __block int launchError = 0;
             if (currentSession->isMainThread) {
+                const bool shouldJoin = joinMainThread && !asyncSpawn;
                 params->storeRootThread = true;
                 // I'm still not sure why this is needed specially for dash and no other commands:
                 // Needed for pipes
@@ -5972,35 +6215,40 @@ int ios_system(const char* inputCmd) {
                     NSURL* currentURL = [NSURL fileURLWithPath:currentPath];
                     NSFileCoordinator *fileCoordinator =  [[NSFileCoordinator alloc] initWithFilePresenter:nil];
                     __block volatile pthread_t _tid = NULL;
-                    [fileCoordinator coordinateWritingItemAtURL:currentURL options:0 error:NULL byAccessor:^(NSURL *currentURL) {
+                    __block bool entered = false;
+                    NSError *coordinationError = nil;
+                    [fileCoordinator coordinateWritingItemAtURL:currentURL options:0 error:&coordinationError byAccessor:^(NSURL *currentURL) {
+                        entered = true;
                         currentSession->isMainThread = false;
                         params->storeMainThread = true;
-                        if (createOwnedCommand(&_tid, params) != 0) return;
+                        launchError = createOwnedCommand(&_tid, params, false);
+                        if (launchError) return;
                         // ios_storeThreadId(_tid);
-                        if (!joinMainThread || params->asyncSpawn) pthread_detach(_tid); // a thread must be either joined or detached
+                        if (!shouldJoin) pthread_detach(_tid); // a thread must be either joined or detached
                     }];
-                    // Wait for this process to finish:
-					if (joinMainThread && !params->asyncSpawn && (_tid != NULL)) {
-						pthread_join(_tid, NULL);
-						// If there are auxiliary process, also wait for them:
-						if (currentSession->lastThreadId > 0) pthread_join(currentSession->lastThreadId, NULL);
-						currentSession->lastThreadId = 0;
-						clearRootThread(currentSession);
-					}
+                    // A refused coordinated write skips the accessor. No
+                    // thread can release the reserved interpreter in that case.
+                    if (!entered) {
+                        prepareOwnedCommand(params);
+                        launchError = [coordinationError.domain isEqualToString:NSPOSIXErrorDomain] && coordinationError.code
+                            ? (int)coordinationError.code : EIO;
+                    }
+                    if (!launchError && shouldJoin && _tid) {
+                        joinCommand(_tid, dashCancellation, shellName, originalCommand);
+                        dashCancellation = -1;
+                    }
                     currentSession->isMainThread = true;
                 } else {
                     currentSession->isMainThread = false;
                     params->storeMainThread = true;
                     volatile pthread_t _tid = NULL;
-                    if (createOwnedCommand(&_tid, params) == 0) {
+                    launchError = createOwnedCommand(&_tid, params, false);
+                    if (!launchError) {
                         // ios_storeThreadId(_tid);
                         // Wait for this process to finish:
-                        if (joinMainThread && !params->asyncSpawn) {
-                            pthread_join(_tid, NULL);
-                            // If there are auxiliary process, also wait for them:
-                            if (currentSession->lastThreadId > 0) pthread_join(currentSession->lastThreadId, NULL);
-                            currentSession->lastThreadId = 0;
-                            clearRootThread(currentSession);
+                        if (shouldJoin) {
+                            joinCommand(_tid, dashCancellation, shellName, originalCommand);
+                            dashCancellation = -1;
                         } else {
                             pthread_detach(_tid); // a thread must be either joined or detached
                         }
@@ -6011,12 +6259,13 @@ int ios_system(const char* inputCmd) {
                 ios_log("Starting command %{public}.*s%s, global_errno= %d\n", COMMAND_LOG_ARGS(command), currentSession->global_errno);
                 // Don't send signal if not in main thread. Also, don't join threads.
                 volatile pthread_t _tid_local = NULL;
-                if (createOwnedCommand(&_tid_local, params) == 0) {
-                    // The last command on the command line (with multiple pipes) will be created first
-                    // fprintf(stderr, "Started thread = %x\n", _tid_local);
-                    if (currentSession->lastThreadId == 0 && !params->asyncSpawn) currentSession->lastThreadId = _tid_local; // will be joined later
-                    else pthread_detach(_tid_local); // a thread must be either joined or detached.
-                }
+                launchError = createOwnedCommand(&_tid_local, params, !asyncSpawn);
+                if (!launchError && asyncSpawn) pthread_detach(_tid_local);
+            }
+            if (launchError) {
+                if (dashCancellation == -1)
+                    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &dashCancellation);
+                failedPid = failOwnedCommand(params, launchError);
             }
         } else {
             fprintf(params->stderr, "%s: command not found\n", argv[0]);
@@ -6035,6 +6284,7 @@ int ios_system(const char* inputCmd) {
                 && (handle != RTLD_MAIN_ONLY)
                 && (handle != RTLD_DEFAULT) && (handle != RTLD_NEXT))
                 dlclose(handle);
+            if (params->dashInterpreter) releaseDashInterpreter(params->numInterpreter);
             free(params); // Allocated in ios_system
             currentSession->global_errno = 127;
             ios_storePidStatus(ios_currentPid(), 127);
@@ -6045,14 +6295,24 @@ int ios_system(const char* inputCmd) {
         ios_storePidStatus(ios_currentPid(), currentSession->global_errno);
         ios_storeThreadId(0);
         free(argv); // argv is otherwise freed in cleanup_function
-        free(dontExpand);
         free(params);
     }
     ios_log("returning from ios_system, global_errno= %d\n", currentSession->global_errno);
+    free(shellName);
     free(originalCommand); // releases cmd, which was a strdup of inputCommand
-    if (!callerOwnsStream(thread_stdin)) fflush(thread_stdin);
+    if (failedPid < 0 && dashCancellation != -1) pthread_setcancelstate(dashCancellation, NULL);
+    // A pipeline reader can still be waiting for its producer to run.
+    if (thread_stdin && !callerOwnsStream(thread_stdin) && ftrylockfile(thread_stdin) == 0) {
+        fflush(thread_stdin);
+        funlockfile(thread_stdin);
+    }
     fflush(thread_stdout);
     fflush(thread_stderr);
+    if (failedPid >= 0) {
+        ios_completeCommandThread(failedPid, (pthread_t)-1);
+        pthread_setcancelstate(dashCancellation, NULL);
+        return 126;
+    }
     return currentSession->global_errno;
 }
 

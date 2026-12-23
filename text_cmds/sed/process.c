@@ -60,7 +60,8 @@ static const char sccsid[] = "@(#)process.c	8.6 (Berkeley) 4/20/94";
 #include "extern.h"
 #include "ios_error.h"
 
-static SPACE HS, PS, SS, YS;
+/* The stages of an ios_system pipeline run on separate command threads. */
+static __thread SPACE HS, PS, SS, YS;
 #define	pd		PS.deleted
 #define	ps		PS.space
 #define	psl		PS.len
@@ -74,19 +75,29 @@ static void		 lputs(char *, size_t);
 static __inline int	 regexec_e(regex_t *, const char *, int, int, size_t);
 static void		 regsub(SPACE *, char *, char *);
 static int		 substitute(struct s_command *);
+static void		 free_spaces(void *);
 
 __thread struct s_appends *appends;	/* Array of pointers to strings to append. */
-static int appendx;		/* Index into appends array. */
+static __thread int appendx;		/* Index into appends array. */
 __thread int appendnum;			/* Size of appends array. */
 
-static int lastaddr;		/* Set by applies if last address of a range. */
-static int sdone;		/* If any substitutes since last line input. */
+static __thread int lastaddr;		/* Set by applies if last address of a range. */
+static __thread int sdone;		/* If any substitutes since last line input. */
 				/* Iov structure for 'w' commands. */
-static regex_t *defpreg;
+static __thread regex_t *defpreg;
 __thread size_t maxnsub;
 __thread regmatch_t *match;
 
 #define OUT(s) { fwrite(s, sizeof(u_char), psl, outfile); fputc('\n', outfile); }
+
+static void
+free_spaces(void *unused)
+{
+	free(HS.back);
+	free(PS.back);
+	free(SS.back);
+	free(YS.back);
+}
 
 void
 process(void)
@@ -98,6 +109,7 @@ process(void)
 
 	p = NULL;
 
+	pthread_cleanup_push(free_spaces, NULL);
 	for (linenum = 0; mf_fgets(&PS, REPLACE);) {
 		pd = 0;
 top:
@@ -263,6 +275,7 @@ new:		if (!sed_nflag && !pd)
 			OUT(ps)
 		flush_appends();
 	} /* for all lines */
+	pthread_cleanup_pop(1);
 }
 
 /*
@@ -528,7 +541,7 @@ lputs(char *s, size_t len)
 	int c, col, width;
 	char *p;
 	struct winsize win;
-	static int termwidth = -1;
+	static __thread int termwidth = -1;
 	size_t clen, i;
 	wchar_t wc;
 	mbstate_t mbs;
@@ -630,6 +643,17 @@ regexec_e(regex_t *preg, const char *string, int eflags, int nomatch,
 	/* NOTREACHED */
 }
 
+/* Keep the old buffer available to free_spaces if growth fails. */
+static void
+grow_space(SPACE *sp, size_t size)
+{
+	char *buffer = realloc(sp->back, size);
+	if (buffer == NULL)
+		err(1, "realloc");
+	sp->space = sp->back = buffer;
+	sp->blen = size;
+}
+
 /*
  * regsub - perform substitutions after a regexp match
  * Based on a routine by Henry Spencer
@@ -643,13 +667,9 @@ regsub(SPACE *sp, char *string, char *src)
 #define	NEEDSP(reqlen)							\
 	/* XXX What is the +1 for? */					\
 	if (sp->len + (reqlen) + 1 >= sp->blen) {			\
-		sp->blen += (reqlen) + 1024;				\
-		if ((sp->space = sp->back = realloc(sp->back, sp->blen)) \
-		    == NULL)						\
-            fprintf(thread_stderr, "sed: realloc: %s\n", strerror(errno)); \
+		grow_space(sp, sp->blen + (reqlen) + 1024);		\
 		dst = sp->space + sp->len;				\
 	}
-    // err(1, "realloc");
 
 	dst = sp->space + sp->len;
 	while ((c = *src++) != '\0') {
@@ -689,13 +709,8 @@ cspace(SPACE *sp, const char *p, size_t len, enum e_spflag spflag)
 
 	/* Make sure SPACE has enough memory and ramp up quickly. */
 	tlen = sp->len + len + 1;
-	if (tlen > sp->blen) {
-		sp->blen = tlen + 1024;
-		if ((sp->space = sp->back = realloc(sp->back, sp->blen)) ==
-            NULL) {
-            err(1, "realloc");
-        }
-    }
+	if (tlen > sp->blen)
+		grow_space(sp, tlen + 1024);
 
 	if (spflag == REPLACE)
 		sp->len = 0;

@@ -81,7 +81,7 @@ struct s_compunit {
  * Linked list pointer to compilation units and pointer to current
  * next pointer.
  */
-static struct s_compunit *script, **cu_nextp = &script;
+static __thread struct s_compunit *script, **cu_nextp;
 
 /*
  * Linked list of files to be processed
@@ -92,17 +92,16 @@ struct s_flist {
 };
 
 /*
- * Linked list pointer to files and pointer to current
- * next pointer.
+ * Keep the head for cleanup while mf_fgets advances the input cursor.
  */
-static struct s_flist *files = NULL, **fl_nextp = &files;
+static __thread struct s_flist *file_head, *files, **fl_nextp;
 
 __thread FILE *infile;			/* Current input file */
 __thread FILE *outfile;			/* Current output file */
 
 __thread int aflag, eflag, sed_nflag;
 __thread int rflags = 0;
-static int rval;		/* Exit status */
+static __thread int rval;		/* Exit status */
 
 /*
  * Current file and line number; line numbers restart across compilation
@@ -110,13 +109,14 @@ static int rval;		/* Exit status */
  */
 const __thread char *fname;		/* File name. */
 const __thread char *outfname;		/* Output file name */
-static char oldfname[PATH_MAX];	/* Old file name (for in-place editing) */
-static char tmpfname[PATH_MAX];	/* Temporary file name (for in-place editing) */
+static __thread char oldfname[PATH_MAX];	/* Old file name (for in-place editing) */
+static __thread char tmpfname[PATH_MAX];	/* Temporary file name (for in-place editing) */
 const __thread char *inplace;		/* Inplace edit file extension. */
 __thread u_long linenum;
 
 static void add_compunit(enum e_cut, char *);
 static void add_file(char *);
+static void free_files(void *);
 static int inplace_edit(char **);
 static void usage(void);
 
@@ -130,10 +130,6 @@ sed_main(int argc, char *argv[])
     aflag = eflag = sed_nflag = rflags = 0;
     infile = NULL;
     outfile = NULL;
-    fl_nextp = &files;
-    if (files != NULL) {
-        while (files != NULL) { struct s_flist *next = files->next; free(files); files = next; }
-    }
     cu_nextp = &script;
     if (script != NULL) {
         while (script != NULL) { struct s_compunit *next = script->next; free(script); script = next; }
@@ -191,18 +187,22 @@ sed_main(int argc, char *argv[])
 
 	compile();
 
-	/* Continue with first and start second usage */
+	/* Register before allocating the first node, including partial lists. */
+	fl_nextp = &file_head;
+	pthread_cleanup_push(free_files, NULL);
 	if (*argv)
 		for (; *argv; argv++)
 			add_file(*argv);
 	else
 		add_file(NULL);
+	files = file_head;
 	process();
 	cfclose(prog, NULL);
 	// if (fclose(stdout))
 	//	err(1, "stdout");
     if ((infile != NULL) && (infile != thread_stdin)) fclose(infile);
     if ((outfile != NULL) && (outfile != thread_stdout)) fclose(outfile);
+	pthread_cleanup_pop(1);
     exit(rval);
 }
 
@@ -223,9 +223,9 @@ char *
 cu_fgets(char *buf, int n, int *more)
 {
 	static __thread enum {ST_EOF, ST_FILE, ST_STRING} state = ST_EOF;
-	static FILE *f;		/* Current open file */
-	static char *s;		/* Current pointer inside string */
-	static char string_ident[30];
+	static __thread FILE *f;		/* Current open file */
+	static __thread char *s;		/* Current pointer inside string */
+	static __thread char string_ident[30];
 	char *p;
 
 again:
@@ -323,7 +323,7 @@ mf_fgets(SPACE *sp, enum e_spflag spflag)
 	size_t len;
 	char *p;
 	int c;
-	static int firstfile;
+	static __thread int firstfile;
 
 	if (infile == NULL) {
 		/* stdin? */
@@ -476,6 +476,19 @@ add_file(char *s)
 	*fl_nextp = fp;
 	fp->fname = s;
 	fl_nextp = &fp->next;
+}
+
+static void
+free_files(void *unused)
+{
+	struct s_flist *file = file_head;
+
+	while (file != NULL) {
+		struct s_flist *next = file->next;
+		free(file);
+		file = next;
+	}
+	file_head = files = NULL;
 }
 
 int

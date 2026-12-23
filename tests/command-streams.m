@@ -3,12 +3,15 @@
 #import "ios_system.h"
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void timedOut(int signal) { _Exit(124); }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
+        BOOL waitForChild = argc > 1 && !strcmp(argv[1], "--wait");
+        if (waitForChild) { argv++; argc--; }
         if (argc != 3 && argc != 4) return 64;
         signal(SIGALRM, timedOut);
         alarm(10);
@@ -26,7 +29,14 @@ int main(int argc, char **argv) {
         if (ashell_register_owned_streams(input, output, error, &registration)) return 2;
         ios_setStreams(input, output, error);
         joinMainThread = true;
+        pid_t child = waitForChild ? ios_fork() : 0;
+        if (child < 0) return 2;
         int status = ios_system(argv[1]);
+        if (waitForChild) {
+            int result = 0;
+            if (ios_full_waitpid(child, &result, 0) != child || !WIFEXITED(result)) return 2;
+            status = WEXITSTATUS(result);
+        }
         ashell_wait_owned_streams(registration);
         int openStreams = 0;
         for (int i = 0; i < 3; i++) openStreams += fcntl(descriptors[i], F_GETFD) >= 0;
